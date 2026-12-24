@@ -1102,6 +1102,10 @@ def patch_native_libs(root: pathlib.Path) -> None:
     glob_dir = root / "src/native/libs/System.Globalization.Native"
     (glob_dir / "ps5_glob_stub.c").write_text(
         """/* Invariant-mode globalization stub for PS5 (no ICU dependency). */
+int GlobalizationNative_LoadICU(void);
+int GlobalizationNative_InitICUFunctions(void* a, void* b, const char* c, const char* d);
+int GlobalizationNative_GetICUVersion(void);
+
 int GlobalizationNative_LoadICU(void) { return 0; }
 int GlobalizationNative_InitICUFunctions(void* a, void* b, const char* c, const char* d) {
     (void)a; (void)b; (void)c; (void)d; return 0;
