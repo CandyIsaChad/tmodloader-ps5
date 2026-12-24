@@ -88,6 +88,11 @@ internal static class TmlReleaseFetcher
         {
             return true;
         }
+        string subName = Path.GetFileNameWithoutExtension(fileName);
+        if (File.Exists(Path.Combine(installDir, "Libraries", subName, "1.0.0", fileName)))
+        {
+            return true;
+        }
         string libsDir = Path.Combine(installDir, "Libraries");
         if (!Directory.Exists(libsDir))
         {
@@ -240,7 +245,9 @@ internal static class TmlReleaseFetcher
             };
             File.WriteAllText(Path.Combine(installDir, "tml_install_meta.json"), JsonSerializer.Serialize(meta, s_jsonOptions));
 
+            log($"[TML] Wrote tml_install_meta.json ({extractedFiles} files). Verifying install...");
             TmlInstallStatus status = GetStatus(docsDir);
+            log($"[TML] Verification: installed={status.Installed} tml={status.TmlDllExists} fna={status.FnaDllExists} relogic={status.ReLogicDllExists}");
             if (!status.Installed)
             {
                 throw new InvalidOperationException(

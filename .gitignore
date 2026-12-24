@@ -2,6 +2,9 @@
 dist/
 build/
 .deps/
+bin/
+obj/
+__pycache__/
 *.tar.gz
 *.tar.zst
 *.elf

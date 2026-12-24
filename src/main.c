@@ -8,7 +8,10 @@
 #include <ps5platform/klog.h>
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,8 +23,6 @@
 
 extern int sceSystemServiceHideSplashScreen(void);
 extern int sceSystemServiceLoadExec(const char *path, const char *const *argv);
-extern int sceNetInit(void);
-extern int sceNetPoolCreate(const char *name, int size, int flags);
 extern int sceKernelUsleep(uint32_t usec);
 
 /* CoreCLR static host entry points (from libcoreclr_static.a) */
@@ -247,11 +248,82 @@ void catchReturnFromMain(int status) {
 
 typedef int (*managed_ps5_main_fn)(const char *data_dir, const char *app_dir, void *log_cb);
 
+extern void _start(void);
+
+static void write_str_fd(int fd, const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    (void)write(fd, s, n);
+}
+
+static void write_hex_fd(int fd, uint64_t v) {
+    static const char kHex[] = "0123456789abcdef";
+    char buf[19];
+    buf[0] = '0'; buf[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        buf[2 + i] = kHex[(v >> ((15 - i) * 4)) & 0xF];
+    }
+    buf[18] = '\0';
+    write_str_fd(fd, buf);
+}
+
+static void ps5_crash_handler(int sig, siginfo_t *info, void *uctx) {
+    int fd = open("/app0/crash_rip.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        uintptr_t base = (uintptr_t)&_start & ~(uintptr_t)0x3FFFULL;
+        ucontext_t *uc = (ucontext_t *)uctx;
+        uint64_t rip = uc ? (uint64_t)uc->uc_mcontext.mc_rip : 0;
+        uint64_t rsp = uc ? (uint64_t)uc->uc_mcontext.mc_rsp : 0;
+        uint64_t rbp = uc ? (uint64_t)uc->uc_mcontext.mc_rbp : 0;
+        uint64_t rdi = uc ? (uint64_t)uc->uc_mcontext.mc_rdi : 0;
+        uint64_t rsi = uc ? (uint64_t)uc->uc_mcontext.mc_rsi : 0;
+        uint64_t rax = uc ? (uint64_t)uc->uc_mcontext.mc_rax : 0;
+        uint64_t faddr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+        write_str_fd(fd, "SIG="); write_hex_fd(fd, (uint64_t)sig);
+        write_str_fd(fd, "\nBASE="); write_hex_fd(fd, (uint64_t)base);
+        write_str_fd(fd, "\nRIP="); write_hex_fd(fd, rip);
+        write_str_fd(fd, "\nRIP_OFF="); write_hex_fd(fd, rip >= base ? rip - base : 0);
+        write_str_fd(fd, "\nFAULT="); write_hex_fd(fd, faddr);
+        write_str_fd(fd, "\nRSP="); write_hex_fd(fd, rsp);
+        write_str_fd(fd, "\nRBP="); write_hex_fd(fd, rbp);
+        write_str_fd(fd, "\nRAX="); write_hex_fd(fd, rax);
+        write_str_fd(fd, "\nRDI="); write_hex_fd(fd, rdi);
+        write_str_fd(fd, "\nRSI="); write_hex_fd(fd, rsi);
+        write_str_fd(fd, "\nBT:\n");
+        uint64_t *fp = (uint64_t *)(uintptr_t)rbp;
+        for (int i = 0; i < 12 && fp && (uintptr_t)fp > 0x10000ULL; i++) {
+            uint64_t ret = fp[1];
+            write_hex_fd(fd, ret);
+            write_str_fd(fd, " (off ");
+            write_hex_fd(fd, ret >= base ? ret - base : 0);
+            write_str_fd(fd, ")\n");
+            uint64_t *next = (uint64_t *)(uintptr_t)fp[0];
+            if (next <= fp || (uintptr_t)next - (uintptr_t)fp > 0x100000ULL) break;
+            fp = next;
+        }
+        close(fd);
+    }
+    _exit(128 + (sig & 0x7f));
+}
+
+static void install_crash_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ps5_crash_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP };
+    for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, NULL);
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 
     ps5_fp_ieee();
+    install_crash_handlers();
     ps5_klog_capture_stderr("[TML_PS5] ");
     sceSystemServiceHideSplashScreen();
 
@@ -265,12 +337,36 @@ int main(int argc, char **argv) {
     g_log_fp = fopen("/app0/tml_ps5.log", "w");
     if (g_log_fp) chmod("/app0/tml_ps5.log", 0666);
 
+    /* Redirect stdout/stderr into /app0/clr_stderr.txt so CoreCLR PAL/EE diagnostics are visible */
+    int err_fd = open("/app0/clr_stderr.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (err_fd >= 0) {
+        dup2(err_fd, STDOUT_FILENO);
+        dup2(err_fd, STDERR_FILENO);
+        close(err_fd);
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+    }
+
     logf("=== tModLoader PS5 Native Host Boot ===");
     logf("DMEM=%d MiB", tml_get_available_memory_mb());
 
-    int net_rc = sceNetInit();
-    int pool_id = sceNetPoolCreate("tml_net", 256 * 1024, 0);
-    logf("NET: sceNetInit=0x%x pool=%d", (unsigned)net_rc, pool_id);
+    /* Load libSceNet.sprx dynamically so it is not a hard DT_NEEDED dependency */
+    void *net_mod = dlopen("libSceNet.sprx", RTLD_NOW | RTLD_LOCAL);
+    if (net_mod) {
+        typedef int (*net_init_fn)(void);
+        typedef int (*net_pool_fn)(const char *, int, int);
+        net_init_fn pNetInit = (net_init_fn)dlsym(net_mod, "sceNetInit");
+        net_pool_fn pNetPoolCreate = (net_pool_fn)dlsym(net_mod, "sceNetPoolCreate");
+        if (pNetInit && pNetPoolCreate) {
+            int net_rc = pNetInit();
+            int pool_id = pNetPoolCreate("tml_net", 256 * 1024, 0);
+            logf("NET: sceNetInit=0x%x pool=%d", (unsigned)net_rc, pool_id);
+        } else {
+            logf("NET: libSceNet.sprx symbols missing (init=%p pool=%p)", (void *)pNetInit, (void *)pNetPoolCreate);
+        }
+    } else {
+        logf("NET: dlopen(libSceNet.sprx) unavailable; relying on libkernel sockets");
+    }
 
     /* Configure runtime & rendering environment */
     setenv("HOME", "/data/tmodloader", 1);
@@ -280,7 +376,13 @@ int main(int argc, char **argv) {
     setenv("DOTNET_EnableWriteXorExecute", "0", 1);
     setenv("DOTNET_EnableDiagnostics", "0", 1);
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1);
-    setenv("DOTNET_GCHeapHardLimit", "0x200000000", 1); /* 8 GiB GC cap inside 11.4 GiB DMEM */
+    setenv("DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY", "0", 1);
+    setenv("DOTNET_UseGCWriteBarrierCopy", "0", 1);
+    setenv("DOTNET_GCWriteBarrier", "3", 1);
+    setenv("DOTNET_EnableCrashReport", "0", 1);
+    setenv("DOTNET_gcConcurrent", "0", 1);
+    setenv("DOTNET_GCDynamicAdaptationMode", "0", 1);
+    setenv("DOTNET_GCHeapHardLimit", "0x180000000", 1); /* 6 GiB GC cap inside 11.4 GiB DMEM */
     setenv("SDL_VIDEO_DRIVER", "ps5", 1);
     setenv("SDL_AUDIO_DRIVER", "ps5", 1);
     setenv("FNA3D_FORCE_DRIVER", "SDL", 1);
@@ -302,12 +404,22 @@ int main(int argc, char **argv) {
         "APP_PATHS",
         "NATIVE_DLL_SEARCH_DIRECTORIES",
         "System.Globalization.Invariant",
+        "System.Globalization.PredefinedCulturesOnly",
+        "System.Diagnostics.Tracing.EventSource.IsSupported",
+        "System.Diagnostics.Metrics.Meter.IsSupported",
+        "System.Diagnostics.Debugger.IsSupported",
+        "System.Net.Http.SocketsHttpHandler.Http3Support",
     };
     const char *vals[] = {
         tpa,
         "/app0/dotnet:/data/tmodloader/tModLoader",
         "/app0/dotnet:/app0",
         "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
     };
 
     void *host_handle = NULL;
@@ -344,6 +456,7 @@ int main(int argc, char **argv) {
         return 3;
     }
 
+    logf("Calling ManagedPs5Host.Ps5Entry.RunMain...");
     int rc = entry("/data/tmodloader", "/app0", (void *)&tml_ps5_log);
     logf("ManagedPs5Host.Ps5Entry.RunMain returned %d", rc);
 

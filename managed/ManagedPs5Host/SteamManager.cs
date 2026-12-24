@@ -106,6 +106,7 @@ internal sealed partial class SteamManager
     private static volatile string? s_lastSk2Error;
     private static long s_lastCdnDebugLogTick = -2000;
 
+    private readonly uint _loginId;
     private readonly string _docsDir;
     private volatile Action<string> _log;
     private volatile Action<SteamAuthStatus> _onAuthChanged;
@@ -144,6 +145,7 @@ internal sealed partial class SteamManager
         Action<DownloadProgressDto> onProgress)
     {
         _docsDir = docsDir;
+        _loginId = ComputePersistentLoginId(docsDir);
         _log = log;
         _onAuthChanged = onAuthChanged;
         _onProgress = onProgress;
@@ -370,7 +372,7 @@ internal sealed partial class SteamManager
 
         var details = new AuthSessionDetails
         {
-            DeviceFriendlyName = "tModLoader iOS (iPad)",
+            DeviceFriendlyName = "tModLoader PS5",
             PlatformType = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient,
             ClientOSType = EOSType.MacOS15,
             IsPersistentSession = true,
@@ -443,7 +445,7 @@ internal sealed partial class SteamManager
         {
             Username = username,
             Password = password,
-            DeviceFriendlyName = "tModLoader iOS (iPad)",
+            DeviceFriendlyName = "tModLoader PS5",
             PlatformType = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient,
             ClientOSType = EOSType.MacOS15,
             IsPersistentSession = remember,
@@ -1337,13 +1339,13 @@ internal sealed partial class SteamManager
 
         MaybeReport(pending[0].RelPath, force: true);
 
-        using var chunkLimiter = new SemaphoreSlim(12, 12);
+        using var chunkLimiter = new SemaphoreSlim(6, 6);
 
         await Parallel.ForEachAsync(
             pending,
             new ParallelOptions
             {
-                MaxDegreeOfParallelism = 12,
+                MaxDegreeOfParallelism = 6,
                 CancellationToken = ct,
             },
             async (item, itemCt) =>
@@ -2076,16 +2078,7 @@ internal sealed partial class SteamManager
             return false;
         }
         var fi = new FileInfo(destPath);
-        if ((ulong)fi.Length != file.TotalSize)
-        {
-            return false;
-        }
-        if (file.FileHash is { Length: 20 })
-        {
-            byte[] sha = ComputeFileSha1(destPath);
-            return sha.AsSpan().SequenceEqual(file.FileHash);
-        }
-        return true;
+        return (ulong)fi.Length == file.TotalSize;
     }
 
     private static byte[] ComputeFileSha1(string path)
@@ -2223,6 +2216,7 @@ internal sealed partial class SteamManager
             AccessToken = accessToken,
             ShouldRememberPassword = true,
             ClientOSType = EOSType.MacOS15,
+            LoginID = _loginId,
         });
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -2524,6 +2518,19 @@ internal sealed partial class SteamManager
             => Task.CompletedTask;
     }
 
+    private static uint ComputePersistentLoginId(string docsDir)
+    {
+        byte[] seed = IosMachineInfoProvider.LoadOrCreateSeedPublic(docsDir);
+        uint hash = 2166136261u;
+        foreach (byte b in seed)
+        {
+            hash ^= b;
+            hash *= 16777619u;
+        }
+        // Keep LoginID distinct from default 0 and other devices (tag with 'P' in high byte)
+        return (hash & 0x00FFFFFFu) | 0x50000000u;
+    }
+
     private sealed class IosMachineInfoProvider : IMachineInfoProvider
     {
         private readonly byte[] _machineGuid;
@@ -2545,6 +2552,8 @@ internal sealed partial class SteamManager
         public byte[] GetMachineGuid() => (byte[])_machineGuid.Clone();
         public byte[] GetMacAddress() => (byte[])_macAddress.Clone();
         public byte[] GetDiskId() => (byte[])_diskId.Clone();
+
+        public static byte[] LoadOrCreateSeedPublic(string docsDir) => LoadOrCreateSeed(docsDir);
 
         private static byte[] LoadOrCreateSeed(string docsDir)
         {

@@ -19,9 +19,6 @@ public static class TmlIosHost
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void NativeMemoryPressureDelegate(int level);
 
-    private static NativeMemoryPressureDelegate? s_memPressureDelegate;
-    private static long s_lastPressureGcTick;
-    private static long s_lastAvailCheckTick;
     private static readonly ConcurrentDictionary<(MethodBase Target, MethodInfo Manipulator), byte> s_seenIlHooks = new();
 
     private static readonly object s_lock = new();
@@ -91,9 +88,6 @@ public static class TmlIosHost
     private static NativeGetScreenPixelsDelegate? s_getScreenPixelsFn;
     private static NativeGetAvailableMemoryMbDelegate? s_getAvailMemMbFn;
     private static NativeTrimMemoryDelegate? s_trimNativeMemFn;
-    private static NativeRegisterMemoryPressureDelegate? s_registerMemPressureFn;
-    private static NativeAutoreleasePushDelegate? s_autoreleasePushFn;
-    private static NativeAutoreleasePopDelegate? s_autoreleasePopFn;
 
     private static void ResolveMainBinaryExports()
     {
@@ -111,18 +105,6 @@ public static class TmlIosHost
             if (s_trimNativeMemFn == null && NativeLibrary.TryGetExport(main, "tml_trim_native_memory", out IntPtr pTrim))
             {
                 s_trimNativeMemFn = Marshal.GetDelegateForFunctionPointer<NativeTrimMemoryDelegate>(pTrim);
-            }
-            if (s_registerMemPressureFn == null && NativeLibrary.TryGetExport(main, "tml_register_memory_pressure_callback", out IntPtr pReg))
-            {
-                s_registerMemPressureFn = Marshal.GetDelegateForFunctionPointer<NativeRegisterMemoryPressureDelegate>(pReg);
-            }
-            if (s_autoreleasePushFn == null && NativeLibrary.TryGetExport(main, "tml_autorelease_push", out IntPtr pPush))
-            {
-                s_autoreleasePushFn = Marshal.GetDelegateForFunctionPointer<NativeAutoreleasePushDelegate>(pPush);
-            }
-            if (s_autoreleasePopFn == null && NativeLibrary.TryGetExport(main, "tml_autorelease_pop", out IntPtr pPop))
-            {
-                s_autoreleasePopFn = Marshal.GetDelegateForFunctionPointer<NativeAutoreleasePopDelegate>(pPop);
             }
         }
         catch (Exception ex)
@@ -155,7 +137,6 @@ public static class TmlIosHost
 
                 IosPlatformCompat.EnsureApplied(Log);
                 ResolveMainBinaryExports();
-                RegisterNativeMemoryPressureHandler();
 
                 try
                 {
@@ -733,11 +714,22 @@ public static class TmlIosHost
 
             Type? modLoaderType = tml.GetType("Terraria.ModLoader.ModLoader", throwOnError: false);
             MethodInfo? modLoaderUnload = modLoaderType?.GetMethod("Unload", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
-            AddHook(modLoaderUnload, new Action<Action>(orig =>
+            if (modLoaderUnload != null && modLoaderUnload.ReturnType == typeof(bool))
             {
-                s_seenIlHooks.Clear();
-                orig();
-            }), "ModLoader.Unload (clear ILHook dedup)");
+                AddHook(modLoaderUnload, new Func<Func<bool>, bool>(orig =>
+                {
+                    s_seenIlHooks.Clear();
+                    return orig();
+                }), "ModLoader.Unload (clear ILHook dedup)");
+            }
+            else
+            {
+                AddHook(modLoaderUnload, new Action<Action>(orig =>
+                {
+                    s_seenIlHooks.Clear();
+                    orig();
+                }), "ModLoader.Unload (clear ILHook dedup)");
+            }
 
             MethodInfo? forceStaticAsm = progType.GetMethod("ForceStaticInitializers", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(Assembly) }, null);
             AddHook(forceStaticAsm, new Action<Action<Assembly>, Assembly>((orig, asm) =>
@@ -884,37 +876,47 @@ public static class TmlIosHost
                 }, "SDL2_FNAPlatform.GetCurrentDisplayMode");
             }
         }
-        // Drain Objective-C @autoreleasepool every Game.Tick() since FNA's RunLoop never returns
-        // to UIApplicationMain; also poll os_proc_available_memory() every 15s and proactively
-        // compact/trim before iPadOS Jetsam can SIGKILL during long Hardmode sessions.
-        Type? gameType = fnaAsm.GetType("Microsoft.Xna.Framework.Game", throwOnError: false);
-        MethodInfo? gameTick = gameType?.GetMethod("Tick", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
-        if (gameTick != null && s_autoreleasePushFn != null && s_autoreleasePopFn != null)
+        // Clamp in-game resolution changes cleanly to the PS5's native 1920x1080 VideoOut display.
+        MethodInfo? setDisplayMode = s_mainType?.GetMethod(
+            "SetDisplayMode",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+            null,
+            new[] { typeof(int), typeof(int), typeof(bool) },
+            null
+        );
+        if (setDisplayMode != null)
         {
-            AddHook(gameTick, new Action<Action<object>, object>((orig, self) =>
+            int lastW = -1, lastH = -1;
+            bool lastFs = false;
+            AddHook(setDisplayMode, new Action<Action<int, int, bool>, int, int, bool>((orig, w, h, fullscreen) =>
             {
-                IntPtr pool = s_autoreleasePushFn();
+                int cw = Math.Clamp(w, 800, s_nativeScreenW);
+                int ch = Math.Clamp(h, 600, s_nativeScreenH);
+                if (cw != lastW || ch != lastH || fullscreen != lastFs)
+                {
+                    lastW = cw; lastH = ch; lastFs = fullscreen;
+                    Log($"[TmlHost] SetDisplayMode({cw}x{ch}, fs={fullscreen})");
+                }
                 try
                 {
-                    orig(self);
+                    orig(cw, ch, fullscreen);
                 }
-                finally
+                catch (Exception ex)
                 {
-                    s_autoreleasePopFn(pool);
+                    Log($"[TmlHost] SetDisplayMode error: {ex}");
                 }
+            }), "Main.SetDisplayMode (PS5 clamp)");
+        }
 
-                long now = Environment.TickCount64;
-                long prevCheck = Volatile.Read(ref s_lastAvailCheckTick);
-                if (now - prevCheck >= 15000 &&
-                    Interlocked.CompareExchange(ref s_lastAvailCheckTick, now, prevCheck) == prevCheck)
-                {
-                    int availMb = SafeGetAvailMemMb();
-                    if (availMb > 0 && availMb < 700)
-                    {
-                        CompactAndTrimManagedHeap($"LowAvail({availMb}MB)");
-                    }
-                }
-            }), "Game.Tick (autoreleasepool + LowAvail guard)");
+        MethodInfo? loadContent = s_mainType?.GetMethod("LoadContent", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+        if (loadContent != null)
+        {
+            AddHook(loadContent, new Action<Action<object>, object>((orig, self) =>
+            {
+                long t0 = Environment.TickCount64;
+                orig(self);
+                Log($"[TmlHost] Main.LoadContent() completed in {Environment.TickCount64 - t0} ms.");
+            }), "Main.LoadContent (timing)");
         }
     }
 
@@ -926,7 +928,7 @@ public static class TmlIosHost
         }
 
         int maxW = Math.Max(1920, s_nativeScreenW);
-        int maxH = Math.Max(1200, s_nativeScreenH);
+        int maxH = Math.Max(1080, s_nativeScreenH);
         int rtMaxSize = maxW + (200 * 2 * maxW / 1920);
 
         SetStaticMember(s_mainType, "maxScreenW", maxW);
@@ -934,7 +936,39 @@ public static class TmlIosHost
         SetStaticMember(s_mainType, "_renderTargetMaxSize", rtMaxSize);
         SetStaticMember(s_mainType, "Support4K", true);
         SetStaticMember(s_mainType, "Support8K", true);
-        Log($"[TmlHost] Unlocked max resolution to {maxW}x{maxH} (rtMax={rtMaxSize}, Support4K=true, Support8K=true)");
+
+        // On first boot (default 800x480/800x720 windowed config), default to crisp native 1920x1080 fullscreen.
+        try
+        {
+            const BindingFlags sFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            FieldInfo? pwField = s_mainType.GetField("PendingResolutionWidth", sFlags);
+            FieldInfo? phField = s_mainType.GetField("PendingResolutionHeight", sFlags);
+            int curW = pwField != null ? Convert.ToInt32(pwField.GetValue(null)) : 0;
+            int curH = phField != null ? Convert.ToInt32(phField.GetValue(null)) : 0;
+            if (curW <= 800 && curH <= 720)
+            {
+                pwField?.SetValue(null, s_nativeScreenW);
+                phField?.SetValue(null, s_nativeScreenH);
+                SetStaticMember(s_mainType, "screenWidth", s_nativeScreenW);
+                SetStaticMember(s_mainType, "screenHeight", s_nativeScreenH);
+                SetStaticMember(s_mainType, "startFullscreen", true);
+                FieldInfo? gfxField = s_mainType.GetField("graphics", sFlags);
+                object? gfx = gfxField?.GetValue(null);
+                if (gfx != null)
+                {
+                    Type gt = gfx.GetType();
+                    gt.GetProperty("PreferredBackBufferWidth")?.SetValue(gfx, s_nativeScreenW);
+                    gt.GetProperty("PreferredBackBufferHeight")?.SetValue(gfx, s_nativeScreenH);
+                    gt.GetProperty("IsFullScreen")?.SetValue(gfx, true);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[TmlHost] Note: default 1080p fullscreen setup skipped: {ex.Message}");
+        }
+
+        Log($"[TmlHost] PS5 max resolution configured: {maxW}x{maxH} (rtMax={rtMaxSize})");
     }
 
     public static object CreateNativeDisplayMode()
@@ -959,26 +993,16 @@ public static class TmlIosHost
             return;
         }
 
-        var candidates = new List<(int W, int H)>();
-        foreach (double factor in new[] { 0.50, 0.60, 0.70, 0.75, 0.85, 1.00 })
+        var candidates = new List<(int W, int H)>
         {
-            int cw = ((int)Math.Round(s_nativeScreenW * factor / 8.0)) * 8;
-            int ch = ((int)Math.Round(s_nativeScreenH * factor / 8.0)) * 8;
-            if (cw >= 800 && ch >= 720)
-            {
-                candidates.Add((cw, ch));
-            }
-        }
-
-        if (s_nativeScreenW >= 1600 && s_nativeScreenH >= 1200)
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+        };
+        if (s_nativeScreenW >= 1280 && s_nativeScreenH >= 720)
         {
-            candidates.Add((1600, 1200));
+            candidates.Add((s_nativeScreenW, s_nativeScreenH));
         }
-        if (s_nativeScreenW >= 1920 && s_nativeScreenH >= 1080)
-        {
-            candidates.Add((1920, 1080));
-        }
-        candidates.Add((s_nativeScreenW, s_nativeScreenH));
 
         foreach (object? adapter in adapters)
         {
@@ -1164,41 +1188,6 @@ public static class TmlIosHost
             Log($"[TmlHost] Warning: ILHook failed for {label}: {ex.Message}");
             return false;
         }
-    }
-
-    private static void RegisterNativeMemoryPressureHandler()
-    {
-        try
-        {
-            if (s_registerMemPressureFn == null)
-            {
-                Log("[Mem] Warning: tml_register_memory_pressure_callback export not found in main binary.");
-                return;
-            }
-            s_memPressureDelegate ??= OnNativeMemoryPressure;
-            s_registerMemPressureFn(s_memPressureDelegate);
-            Log($"[Mem] Registered iOS memory-pressure GC handler (avail={SafeGetAvailMemMb()} MB).");
-        }
-        catch (Exception ex)
-        {
-            Log($"[Mem] Warning: Could not register memory-pressure handler: {ex.Message}");
-        }
-    }
-
-    private static void OnNativeMemoryPressure(int level)
-    {
-        long now = Environment.TickCount64;
-        long prev = Volatile.Read(ref s_lastPressureGcTick);
-        if (level < 2 && now - prev < 3000)
-        {
-            return;
-        }
-        if (Interlocked.CompareExchange(ref s_lastPressureGcTick, now, prev) != prev)
-        {
-            return;
-        }
-
-        CompactAndTrimManagedHeap(level >= 2 ? "iOS-CRITICAL" : "iOS-WARN");
     }
 
     private static void CompactAndTrimManagedHeap(string stage)

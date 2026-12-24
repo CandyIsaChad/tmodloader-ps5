@@ -50,12 +50,48 @@ for brotli in "$CLR_DIR/native"/libbrotli*.a; do
 done
 python3 "$ROOT/scripts/gen_pinvoke_tables.py" "$WORK/gen/ps5_pinvoke_tables.c" "${PINVOKE_SPECS[@]}"
 
+echo "==> 1b/6 Converting XOM template objects to .rodata & generating patchedcode mirror..."
+OBJCOPY="${OBJCOPY:-$(command -v llvm-objcopy || command -v objcopy)}"
+for xom_obj in thunktemplates.S.o jithelpers_fastwritebarriers.S.o; do
+    ar p "$CLR_DIR/native/libcoreclr_static.a" "$xom_obj" > "$WORK/obj/${xom_obj}.raw"
+    "$OBJCOPY" \
+        -R .eh_frame -R .rela.eh_frame -R '.debug_*' -R '.rela.debug_*' \
+        --rename-section .text=.rodata,alloc,load,readonly,data,contents \
+        "$WORK/obj/${xom_obj}.raw" "$WORK/obj/${xom_obj%.o}_rodata.o"
+    rm -f "$WORK/obj/${xom_obj}.raw"
+done
+
+ar p "$CLR_DIR/native/libcoreclr_static.a" patchedcode.S.o > "$WORK/obj/patchedcode.S.o.raw"
+"$OBJCOPY" -O binary --only-section=.text "$WORK/obj/patchedcode.S.o.raw" "$WORK/gen/patchedcode.bin"
+rm -f "$WORK/obj/patchedcode.S.o.raw"
+python3 - "$WORK/gen/patchedcode.bin" "$WORK/gen/ps5_patchedcode_mirror.c" <<'PY'
+import sys, pathlib
+data = pathlib.Path(sys.argv[1]).read_bytes()
+lines = [
+    "#include <stddef.h>",
+    "#include <stdint.h>",
+    "const uint8_t kPs5PatchedCodeMirror[] = {",
+]
+for i in range(0, len(data), 16):
+    chunk = ", ".join(f"0x{b:02x}" for b in data[i:i+16])
+    lines.append(f"    {chunk},")
+lines.append("};")
+lines.append(f"const size_t kPs5PatchedCodeMirrorSize = {len(data)};")
+pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+rm -f "$WORK/gen/patchedcode.bin"
+
 echo "==> 2/6 Compiling PS5 host sources & CRT..."
 cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
     -I"$CLR_DIR/include" -I"$DEPS_DIR/include" \
     -c "$ROOT/src/main.c" -o "$WORK/obj/main.o"
 cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
     -c "$ROOT/src/ps5_compat_shims.c" -o "$WORK/obj/ps5_compat_shims.o"
+cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
+    -I"$DEPS_DIR/include" \
+    -c "$ROOT/src/ps5_launcher_ui.c" -o "$WORK/obj/ps5_launcher_ui.o"
+cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
+    -c "$WORK/gen/ps5_patchedcode_mirror.c" -o "$WORK/obj/ps5_patchedcode_mirror.o"
 cc -std=c11 -O2 -ffunction-sections -fdata-sections \
     -c "$WORK/gen/ps5_pinvoke_tables.c" -o "$WORK/obj/ps5_pinvoke_tables.o"
 cc -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
@@ -82,7 +118,7 @@ CLR_ARCHIVES=()
 while IFS= read -r a; do
     base="$(basename "$a")"
     case "$base" in
-        *_dac.a|*-dbi.a|*_ppdb.a|*nohost*.a|*_mergeable.a|libclrgc*.a|libz.a|libzlib*.a|libclrjit.a)
+        *_dac.a|*-dbi.a|*_ppdb.a|*nohost*.a|*_mergeable.a|libclrgc*.a|libz.a|libzlib*.a|libclrjit.a|libaotminipal.a|libdbgutil.a|libgcinfo_universal_*.a|libgcinfo_win_*.a)
             continue
             ;;
     esac
@@ -97,10 +133,18 @@ EOF
 
 "$SDK/bin/prospero-lld" \
     "${radv_linker_script[@]}" --eh-frame-hdr -z nodynamic-undefined-weak "${radv_link_flags[@]}" \
+    --wrap=ps5_static_lookup_sdl3 \
+    --wrap=mmap --wrap=mprotect --wrap=sigaltstack --wrap=sigaction \
+    --wrap=_exit --wrap=exit --wrap=abort \
+    --wrap=dlopen --wrap=dlsym --wrap=dlclose --wrap=minipal_getexepath --wrap=sysconf --wrap=ps5_dladdr \
+    --wrap=memcpy --wrap=fcntl --wrap=_ZN15VMToOSInterface8OpenFileEPKDsb \
+    --wrap=ps5_getaddrinfo --wrap=ps5_freeaddrinfo --wrap=ps5_readdir --wrap=readdir --wrap=lstat --wrap=chdir --wrap=getcwd --wrap=sceKernelAllocateDirectMemory --wrap=ps5_vmem_decommit --wrap=madvise --wrap=minipal_memory_barrier_process_wide \
+    --wrap=_ZN15GCToOSInterface10DebugBreakEv \
     --version-script "$WORK/gen/ps5-hide-exports.map" --exclude-libs=ALL \
     -e _start -o "$WORK/llvm-pie.elf" \
     "$WORK/obj/app_crt.o" "$WORK/obj/app_cpp_runtime.o" \
-    "$WORK/obj/main.o" "$WORK/obj/ps5_compat_shims.o" "$WORK/obj/ps5_pinvoke_tables.o" \
+    "$WORK/obj/main.o" "$WORK/obj/ps5_compat_shims.o" "$WORK/obj/ps5_launcher_ui.o" "$WORK/obj/ps5_pinvoke_tables.o" \
+    "$WORK/obj/thunktemplates.S_rodata.o" "$WORK/obj/jithelpers_fastwritebarriers.S_rodata.o" "$WORK/obj/ps5_patchedcode_mirror.o" \
     "$WORK/stubs/libSceAgc.so" "$WORK/stubs/libSceAgcDriver.so" "$WORK/stubs/libSceMouse.so" \
     --start-group \
         "${CLR_ARCHIVES[@]}" \
@@ -128,6 +172,7 @@ cp "$PS5_VULKAN/runtime/libc.prx" "$APP/sce_module/libc.prx"
 
 echo "==> 6/6 Staging managed .NET BCL + ManagedPs5Host + CA certs..."
 cp -a "$CLR_DIR/managed/." "$APP/dotnet/"
+cp "$CLR_DIR/managed/System.Private.CoreLib.dll" "$APP/"
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
     cp /etc/ssl/certs/ca-certificates.crt "$APP/certs/ca-bundle.crt"
 fi

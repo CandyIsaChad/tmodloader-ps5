@@ -7,6 +7,7 @@ Usage:
 
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -15,7 +16,7 @@ VALID_C_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def collect_symbols(archive: pathlib.Path, strip_prefix: str) -> list[tuple[str, str]]:
-    nm_bin = "llvm-nm"
+    nm_bin = shutil.which("llvm-nm") or shutil.which("llvm-nm-21") or shutil.which("nm") or "nm"
     out = subprocess.check_output([nm_bin, "--defined-only", "-g", str(archive)], text=True)
     pairs: dict[str, str] = {}
     for line in out.splitlines():
@@ -80,6 +81,12 @@ def main() -> None:
         "extern void tml_get_native_screen_pixels(int *w, int *h, float *scale);",
         "extern int  tml_get_available_memory_mb(void);",
         "extern int  tml_trim_native_memory(void);",
+        "extern int  tml_ui_open(void);",
+        "extern void tml_ui_close(void);",
+        "extern void tml_ui_set_state(const char *s, const char *t, const char *m, const char *a, float p, int f);",
+        "extern void tml_ui_set_qr(const uint8_t *modules, int size);",
+        "extern void tml_ui_push_log(const char *line);",
+        "extern int  tml_ui_poll_action(char *out_buf, int buf_sz);",
         "extern void *tml_ps5_alloc_rwx(size_t size);",
         "extern void *tml_ps5_alloc_rwx_in_range(uintptr_t low, uintptr_t high, size_t size);",
         "extern void tml_ps5_free_rwx(void *addr, size_t size);",
@@ -118,6 +125,12 @@ def main() -> None:
         '    { "tml_ps5_patch_data", (void*)&tml_ps5_patch_data },',
         '    { "tml_ps5_readable_size", (void*)&tml_ps5_readable_size },',
         '    { "tml_trim_native_memory", (void*)&tml_trim_native_memory },',
+        '    { "tml_ui_close", (void*)&tml_ui_close },',
+        '    { "tml_ui_open", (void*)&tml_ui_open },',
+        '    { "tml_ui_poll_action", (void*)&tml_ui_poll_action },',
+        '    { "tml_ui_push_log", (void*)&tml_ui_push_log },',
+        '    { "tml_ui_set_qr", (void*)&tml_ui_set_qr },',
+        '    { "tml_ui_set_state", (void*)&tml_ui_set_state },',
         "};",
         "",
         "static const SymEntry kLibcSyms[] = {",
@@ -197,11 +210,12 @@ void *pal_ps5_lookup_static_module(const char *name) {
         strcasecmp(norm, "coreclr") == 0) {
         return PS5_SELF_MOD_HANDLE;
     }
-    /* Map common aliases: SDL2-2.0 -> SDL2, SDL3-0 -> SDL3 */
-    if (strncasecmp(norm, "SDL2", 4) == 0) strcpy(norm, "SDL2");
-    else if (strncasecmp(norm, "SDL3", 4) == 0) strcpy(norm, "SDL3");
-    else if (strncasecmp(norm, "FNA3D", 5) == 0) strcpy(norm, "FNA3D");
-    else if (strncasecmp(norm, "FAudio", 6) == 0) strcpy(norm, "FAudio");
+    /* Map common versioned aliases (SDL2-2.0 -> SDL2, SDL3-0 -> SDL3) without
+     * hijacking extension libraries like SDL3_shadercross or SDL2_image. */
+    if (strncasecmp(norm, "SDL2", 4) == 0 && (norm[4] == '\0' || norm[4] == '-' || norm[4] == '.')) strcpy(norm, "SDL2");
+    else if (strncasecmp(norm, "SDL3", 4) == 0 && (norm[4] == '\0' || norm[4] == '-' || norm[4] == '.')) strcpy(norm, "SDL3");
+    else if (strncasecmp(norm, "FNA3D", 5) == 0 && (norm[5] == '\0' || norm[5] == '-' || norm[5] == '.')) strcpy(norm, "FNA3D");
+    else if (strncasecmp(norm, "FAudio", 6) == 0 && (norm[6] == '\0' || norm[6] == '-' || norm[6] == '.')) strcpy(norm, "FAudio");
 
     size_t nmods = sizeof(kModules) / sizeof(kModules[0]);
     for (size_t i = 0; i < nmods; i++) {
@@ -233,6 +247,18 @@ void *pal_ps5_lookup_static_symbol(void *mod, const char *sym) {
     if (idx >= 1 && idx <= nmods) {
         void *p = search_table(kModules[idx - 1].syms, kModules[idx - 1].count, sym);
         if (p) return p;
+    }
+    return NULL;
+}
+
+/* Intercept sdl2-compat's incomplete static SDL3 table via -Wl,--wrap=ps5_static_lookup_sdl3 */
+void *__wrap_ps5_static_lookup_sdl3(const char *name) {
+    if (!name || !name[0]) return NULL;
+    size_t nmods = sizeof(kModules) / sizeof(kModules[0]);
+    for (size_t i = 0; i < nmods; i++) {
+        if (strcmp(kModules[i].name, "SDL3") == 0) {
+            return search_table(kModules[i].syms, kModules[i].count, name);
+        }
     }
     return NULL;
 }

@@ -683,11 +683,22 @@ public static partial class IosDebugMenu
             );
             if (unloadMethod != null)
             {
-                hooks.Add(new Hook(unloadMethod, new Action<Action>(orig =>
+                if (unloadMethod.ReturnType == typeof(bool))
                 {
-                    ClearCatalogs();
-                    orig();
-                })));
+                    hooks.Add(new Hook(unloadMethod, new Func<Func<bool>, bool>(orig =>
+                    {
+                        ClearCatalogs();
+                        return orig();
+                    })));
+                }
+                else
+                {
+                    hooks.Add(new Hook(unloadMethod, new Action<Action>(orig =>
+                    {
+                        ClearCatalogs();
+                        orig();
+                    })));
+                }
             }
 
             // 6. Install per-character item override persistence (EnterWorld + SavePlayer)

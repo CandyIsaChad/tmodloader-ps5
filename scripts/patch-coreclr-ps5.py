@@ -145,7 +145,7 @@ static Reservation* register_res_locked(uintptr_t base, size_t size) {
 static int64_t alloc_dmem_chunk(size_t bytes) {
     int64_t phys = -1;
     int64_t total = (int64_t)sceKernelGetDirectMemorySize();
-    int32_t rc = sceKernelAllocateDirectMemory(0, total, bytes, kChunkSize, 3 /* WB_ONION */, &phys);
+    int32_t rc = sceKernelAllocateDirectMemory(0, total, bytes, kChunkSize, 12 /* PS5_KERNEL_DIRECT_TYPE_CPU */, &phys);
     if (rc != 0) {
         return -1;
     }
@@ -1295,7 +1295,7 @@ endif()
     int64_t phys = -1;
     int64_t total = (int64_t)sceKernelGetDirectMemorySize();
     if (sceKernelReserveVirtualRange(&va, 65536, 0, 65536) != 0) return false;
-    if (sceKernelAllocateDirectMemory(0, total, 65536, 65536, 3 /* WB_ONION */, &phys) != 0) return false;
+    if (sceKernelAllocateDirectMemory(0, total, 65536, 65536, 12 /* PS5_KERNEL_DIRECT_TYPE_CPU */, &phys) != 0) return false;
     if (sceKernelMapDirectMemory(&va, 65536, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
                                  PS5_KERNEL_MAP_FIXED, phys, 65536) != 0) return false;
     g_helperPage = (uint8_t*)va;

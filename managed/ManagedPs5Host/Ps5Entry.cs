@@ -23,7 +23,15 @@ public static class Ps5Entry
 
             log($"[Ps5Entry] Starting tModLoader PS5 (dataDir={dataDir}, appDir={appDir})");
 
-            // 1. Auto-fetch tModLoader release from GitHub if not yet installed on PS5
+            // 1. Show native on-screen PS5 launcher UI (Steam QR / Password login + Terraria & tML downloads)
+            bool shouldLaunch = Ps5Launcher.Run(dataDir, log);
+            if (!shouldLaunch)
+            {
+                log("[Ps5Entry] User exited launcher.");
+                return 0;
+            }
+
+            // 2. Fallback check if UI was skipped
             string tmlDll = Path.Combine(tmlDir, "tModLoader.dll");
             if (!File.Exists(tmlDll))
             {
@@ -36,12 +44,10 @@ public static class Ps5Entry
                 ).GetAwaiter().GetResult();
             }
 
-            // 2. Verify Terraria Content folder is present (can be synced from iPad via PS5 Sync tab or FTP)
             if (!Directory.Exists(contentDir) || !Directory.EnumerateFileSystemEntries(contentDir).Any())
             {
-                log($"[Ps5Entry] Terraria Content not found at {contentDir}.");
-                log("[Ps5Entry] Use the iPad app's 'PS5 Sync' tab (or FTP :2121) to upload Terraria/Content, Players, Worlds, and Mods to /data/tmodloader/.");
-                // Still attempt Steam auto-login if refresh token was copied to /data/tmodloader
+                log($"[Ps5Entry] ERROR: Terraria Content still not found at {contentDir}.");
+                return 1;
             }
 
             // 3. Prepare & launch tModLoader natively!
