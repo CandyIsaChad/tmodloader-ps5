@@ -1,0 +1,60 @@
+name: Build PS5 Native Deps (SDL3, sdl2-compat, FNA3D, FAudio)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-deps-ps5:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-18 lld-18 llvm-18 \
+            cmake ninja-build pkg-config make python3 curl wget unzip zstd
+          for tool in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-objcopy lld ld.lld; do
+            if [ -x "/usr/bin/${tool}-18" ]; then
+              sudo ln -sfn "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+            fi
+          done
+
+      - name: Bootstrap PS5_PayloadSDK and download RADV headers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$HOME/ps5-dev"
+          cd "$HOME/ps5-dev"
+          git clone https://github.com/mihawk-99/PS5_Vulkan.git
+          git clone https://github.com/mihawk-99/PS5_PayloadSDK.git
+          cd PS5_Vulkan
+          mkdir -p .deps/native/zlib
+          curl -fsSL -o .deps/native/zlib/zlib-1.3.2.tar.gz \
+            https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+          bash tools/setup-native-dependencies.sh
+          gh release download radv-ps5 --repo "${{ github.repository }}" \
+            --pattern radv-ps5-release.tar.zst --dir .deps/native --clobber
+          tar --zstd -C .deps/native -xf .deps/native/radv-ps5-release.tar.zst
+
+      - name: Build SDL3, sdl2-compat, FNA3D, and FAudio for PS5
+        run: bash scripts/build-deps-ps5.sh
+
+      - name: Publish to GitHub Release (deps-ps5-x64)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view deps-ps5-x64 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create deps-ps5-x64 \
+              --repo "${{ github.repository }}" \
+              --title "PS5 Native Game Deps (SDL3 + sdl2-compat + FNA3D + FAudio)" \
+              --notes "Static x86_64-sie-ps5 libraries for SDL3 (RADV Vulkan + USB KBM + DualSense + AudioOut), sdl2-compat, FNA3D, and FAudio."
+          fi
+          gh release upload deps-ps5-x64 deps-ps5-x64.tar.zst --clobber --repo "${{ github.repository }}"
