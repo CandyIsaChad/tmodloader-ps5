@@ -1035,7 +1035,7 @@ def patch_toolchain(root: pathlib.Path) -> None:
       set(ZLIB_LIBRARY "${CROSS_ROOTFS}/usr/local/lib/libz.a" CACHE FILEPATH "" FORCE)
       set(PS5_COMMON_FLAGS "-fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -fvisibility-nodllstorageclass=default -isystem ${CROSS_ROOTFS}/usr/include/c++/v1 -isystem ${CROSS_ROOTFS}/usr/include -isystem ${CROSS_ROOTFS}/usr/local/include")
       set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${PS5_COMMON_FLAGS}")
-      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PS5_COMMON_FLAGS}")
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PS5_COMMON_FLAGS} -fexceptions -fcxx-exceptions -frtti")
       get_property(_ps5_in_try_compile GLOBAL PROPERTY IN_TRY_COMPILE)
       if(_ps5_in_try_compile)
         set(PS5_TRY_DEFSYMS "-Wl,--defsym=gmtime_r=ps5_gmtime_r -Wl,--defsym=localtime_r=ps5_localtime_r -Wl,--defsym=arc4random_buf=ps5_arc4random_buf -Wl,--defsym=dladdr=ps5_dladdr -Wl,--defsym=utimensat=ps5_utimensat -Wl,--defsym=futimens=ps5_futimens -Wl,--defsym=clock_nanosleep=ps5_clock_nanosleep -Wl,--defsym=getaddrinfo=ps5_getaddrinfo -Wl,--defsym=freeaddrinfo=ps5_freeaddrinfo -Wl,--defsym=statvfs=ps5_statvfs -Wl,--defsym=fstatvfs=ps5_fstatvfs -Wl,--defsym=opendir=ps5_opendir -Wl,--defsym=readdir=ps5_readdir -Wl,--defsym=closedir=ps5_closedir -Wl,--defsym=getpwuid_r=ps5_getpwuid_r -Wl,--defsym=posix_fallocate=ps5_posix_fallocate -Wl,--defsym=access=ps5_access")
