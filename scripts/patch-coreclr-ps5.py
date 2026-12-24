@@ -935,7 +935,7 @@ extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_symbol(void* mod, c
     else
     {
         _ASSERTE(libraryNameOrPath != nullptr);
-        _ASSERTE(libraryNameOrPath[0] != '\0');
+        _ASSERTE(libraryNameOrPath[0] != '\\0');
         dl_handle = dlopen(libraryNameOrPath, RTLD_LAZY);
     }""",
         """#if defined(__PROSPERO__)
