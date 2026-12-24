@@ -1024,6 +1024,10 @@ def patch_toolchain(root: pathlib.Path) -> None:
     set(CMAKE_SYSROOT "${CROSS_ROOTFS}")
     if(TOOLCHAIN STREQUAL "x86_64-sie-ps5")
       set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+      list(APPEND CMAKE_PREFIX_PATH "${CROSS_ROOTFS}/usr/local" "${CROSS_ROOTFS}/usr")
+      set(OPENSSL_ROOT_DIR "${CROSS_ROOTFS}/usr/local")
+      set(OPENSSL_USE_STATIC_LIBS TRUE)
+      set(ZLIB_ROOT "${CROSS_ROOTFS}/usr/local")
       set(PS5_COMMON_FLAGS "-fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -fvisibility-nodllstorageclass=default -isystem ${CROSS_ROOTFS}/usr/include/c++/v1 -isystem ${CROSS_ROOTFS}/usr/include -isystem ${CROSS_ROOTFS}/usr/local/include")
       set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${PS5_COMMON_FLAGS}")
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PS5_COMMON_FLAGS}")
@@ -1037,6 +1041,32 @@ def patch_toolchain(root: pathlib.Path) -> None:
       set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -fuse-ld=lld")
     endif()""",
         "Add PS5 (x86_64-sie-ps5) compiler flags to toolchain.cmake",
+    )
+
+
+def patch_native_libs(root: pathlib.Path) -> None:
+    # Skip Kerberos/GSSAPI (System.Net.Security.Native) on PS5; OpenSSL handles TLS/HTTPS
+    p_extra = root / "src/native/libs/System.Net.Security.Native/extra_libs.cmake"
+    replace_exact(
+        p_extra,
+        "macro(append_extra_security_libs NativeLibsExtra)\n",
+        """macro(append_extra_security_libs NativeLibsExtra)
+  if(TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+    return()
+  endif()
+""",
+        "Skip GSSAPI/Kerberos libs on PS5 in extra_libs.cmake",
+    )
+    p_libs = root / "src/native/libs/CMakeLists.txt"
+    replace_exact(
+        p_libs,
+        """    elseif (FORCE_ANDROID_OPENSSL OR CLR_CMAKE_TARGET_OPENHARMONY)
+        # Both paths use the OpenSSL crypto shim and skip System.Net.Security.Native.
+        add_subdirectory(System.Security.Cryptography.Native)""",
+        """    elseif (FORCE_ANDROID_OPENSSL OR CLR_CMAKE_TARGET_OPENHARMONY OR TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+        # Use OpenSSL crypto shim and skip System.Net.Security.Native (Kerberos/GSSAPI).
+        add_subdirectory(System.Security.Cryptography.Native)""",
+        "Skip System.Net.Security.Native on PS5 in libs/CMakeLists.txt",
     )
 
 
@@ -1054,6 +1084,7 @@ def main() -> None:
     patch_module(root)
     patch_signal(root)
     patch_toolchain(root)
+    patch_native_libs(root)
     print("All CoreCLR PS5 patches applied cleanly!")
 
 

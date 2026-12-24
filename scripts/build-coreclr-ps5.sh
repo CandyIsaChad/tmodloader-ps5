@@ -19,7 +19,11 @@ mkdir -p "$WORK_DIR" "$ROOTFS/bin" "$ROOTFS/usr/include" "$ROOTFS/usr/lib" "$ROO
 mkdir -p "$OUT_DIR/native" "$OUT_DIR/include" "$OUT_DIR/managed"
 
 echo "==> 1/5 Preparing PS5 FreeBSD-compatible cross rootfs at $ROOTFS..."
-touch "$ROOTFS/bin/freebsd-version"
+cat > "$ROOTFS/bin/freebsd-version" <<'EOF'
+#!/bin/sh
+echo 13.2-RELEASE
+EOF
+chmod +x "$ROOTFS/bin/freebsd-version"
 cp -a "$SDK/target/include/." "$ROOTFS/usr/include/"
 cp -a "$SDK/target/lib/." "$ROOTFS/usr/lib/"
 
