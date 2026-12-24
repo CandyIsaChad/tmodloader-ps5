@@ -1677,6 +1677,59 @@ int __wrap_fcntl(int fd, int cmd, ...) {
     return rc;
 }
 
+extern int __real_ioctl(int fd, unsigned long req, ...);
+int __wrap_ioctl(int fd, unsigned long req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+
+    int rc = __real_ioctl(fd, req, arg);
+    if (rc == 0) return 0;
+
+    int saved = errno;
+    if (arg != NULL && (saved == EPERM || saved == EACCES || saved == ENOTTY || saved == ENOSYS || saved == EINVAL)) {
+        if (req == (unsigned long)FIONREAD) {
+            /* PS5 libkernel blocks ioctl(FIONREAD) with EPERM, breaking .NET Socket.Available /
+             * NetworkStream.DataAvailable (Terraria Netplay.InnerClientLoop). Emulate via poll + MSG_PEEK. */
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 0);
+            if (pr == 0) {
+                *(int *)arg = 0;
+                return 0;
+            }
+            uint8_t peek_buf[4096];
+            ssize_t n = recv(fd, peek_buf, sizeof(peek_buf), MSG_PEEK | MSG_DONTWAIT);
+            if (n > 0) {
+                *(int *)arg = (int)n;
+                return 0;
+            }
+            if (n == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+                *(int *)arg = 0;
+                return 0;
+            }
+            return -1;
+        }
+        if (req == (unsigned long)FIONBIO) {
+            int nb = *(int *)arg ? 1 : 0;
+            if (setsockopt(fd, SOL_SOCKET, 0x1200 /* SCE_NET_SO_NBIO */, &nb, sizeof(nb)) == 0) {
+                return 0;
+            }
+        }
+#ifdef SIOCATMARK
+        if (req == (unsigned long)SIOCATMARK) {
+            *(int *)arg = 0;
+            return 0;
+        }
+#endif
+    }
+    errno = saved;
+    return rc;
+}
+
 /* Direct open() replacement for VMToOSInterface::OpenFile (avoids dup/F_DUPFD_CLOEXEC returning EPERM/EINVAL on PS5) */
 int __wrap__ZN15VMToOSInterface8OpenFileEPKDsb(const uint16_t *path16, bool unused) {
     (void)unused;
