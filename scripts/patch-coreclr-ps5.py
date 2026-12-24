@@ -1027,7 +1027,13 @@ def patch_toolchain(root: pathlib.Path) -> None:
       list(APPEND CMAKE_PREFIX_PATH "${CROSS_ROOTFS}/usr/local" "${CROSS_ROOTFS}/usr")
       set(OPENSSL_ROOT_DIR "${CROSS_ROOTFS}/usr/local")
       set(OPENSSL_USE_STATIC_LIBS TRUE)
+      set(OPENSSL_INCLUDE_DIR "${CROSS_ROOTFS}/usr/local/include" CACHE PATH "" FORCE)
+      set(OPENSSL_SSL_LIBRARY "${CROSS_ROOTFS}/usr/local/lib/libssl.a" CACHE FILEPATH "" FORCE)
+      set(OPENSSL_CRYPTO_LIBRARY "${CROSS_ROOTFS}/usr/local/lib/libcrypto.a" CACHE FILEPATH "" FORCE)
+      set(FEATURE_DISTRO_AGNOSTIC_SSL 0 CACHE BOOL "" FORCE)
       set(ZLIB_ROOT "${CROSS_ROOTFS}/usr/local")
+      set(ZLIB_INCLUDE_DIR "${CROSS_ROOTFS}/usr/local/include" CACHE PATH "" FORCE)
+      set(ZLIB_LIBRARY "${CROSS_ROOTFS}/usr/local/lib/libz.a" CACHE FILEPATH "" FORCE)
       set(PS5_COMMON_FLAGS "-fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -fvisibility-nodllstorageclass=default -isystem ${CROSS_ROOTFS}/usr/include/c++/v1 -isystem ${CROSS_ROOTFS}/usr/include -isystem ${CROSS_ROOTFS}/usr/local/include")
       set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${PS5_COMMON_FLAGS}")
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PS5_COMMON_FLAGS}")
@@ -1060,6 +1066,22 @@ def patch_native_libs(root: pathlib.Path) -> None:
     p_libs = root / "src/native/libs/CMakeLists.txt"
     replace_exact(
         p_libs,
+        """elseif (STATIC_LIBS_ONLY)""",
+        """elseif (STATIC_LIBS_ONLY OR TOOLCHAIN STREQUAL "x86_64-sie-ps5")""",
+        "Force STATIC_LIBS_ONLY on PS5 in libs/CMakeLists.txt",
+    )
+    replace_exact(
+        p_libs,
+        """    if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS)
+        add_subdirectory(System.IO.Ports.Native)
+    endif ()""",
+        """    if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+        add_subdirectory(System.IO.Ports.Native)
+    endif ()""",
+        "Skip System.IO.Ports.Native on PS5",
+    )
+    replace_exact(
+        p_libs,
         """    elseif (FORCE_ANDROID_OPENSSL OR CLR_CMAKE_TARGET_OPENHARMONY)
         # Both paths use the OpenSSL crypto shim and skip System.Net.Security.Native.
         add_subdirectory(System.Security.Cryptography.Native)""",
@@ -1067,6 +1089,45 @@ def patch_native_libs(root: pathlib.Path) -> None:
         # Use OpenSSL crypto shim and skip System.Net.Security.Native (Kerberos/GSSAPI).
         add_subdirectory(System.Security.Cryptography.Native)""",
         "Skip System.Net.Security.Native on PS5 in libs/CMakeLists.txt",
+    )
+
+    # Stub System.Globalization.Native-Static on PS5 (runs with DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1)
+    glob_dir = root / "src/native/libs/System.Globalization.Native"
+    (glob_dir / "ps5_glob_stub.c").write_text(
+        """/* Invariant-mode globalization stub for PS5 (no ICU dependency). */
+int GlobalizationNative_LoadICU(void) { return 0; }
+int GlobalizationNative_InitICUFunctions(void* a, void* b, const char* c, const char* d) {
+    (void)a; (void)b; (void)c; (void)d; return 0;
+}
+int GlobalizationNative_GetICUVersion(void) { return 0; }
+""",
+        encoding="utf-8",
+    )
+    replace_exact(
+        glob_dir / "CMakeLists.txt",
+        "project(System.Globalization.Native C)\n",
+        """project(System.Globalization.Native C)
+
+if (TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+    add_library(System.Globalization.Native-Static STATIC ps5_glob_stub.c)
+    set_target_properties(System.Globalization.Native-Static PROPERTIES OUTPUT_NAME System.Globalization.Native CLEAN_DIRECT_OUTPUT 1)
+    install(TARGETS System.Globalization.Native-Static DESTINATION ${STATIC_LIB_DESTINATION} COMPONENT libs)
+    return()
+endif()
+""",
+        "Stub System.Globalization.Native-Static on PS5 (invariant mode)",
+    )
+
+    # Skip test-watchdog on PS5
+    replace_exact(
+        root / "src/coreclr/CMakeLists.txt",
+        """if(NOT CLR_CMAKE_HOST_MACCATALYST AND NOT CLR_CMAKE_HOST_IOS AND NOT CLR_CMAKE_HOST_TVOS AND NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI)
+  add_subdirectory("${CLR_SRC_NATIVE_DIR}/watchdog" test-watchdog)
+endif()""",
+        """if(NOT CLR_CMAKE_HOST_MACCATALYST AND NOT CLR_CMAKE_HOST_IOS AND NOT CLR_CMAKE_HOST_TVOS AND NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+  add_subdirectory("${CLR_SRC_NATIVE_DIR}/watchdog" test-watchdog)
+endif()""",
+        "Skip test-watchdog on PS5",
     )
 
 

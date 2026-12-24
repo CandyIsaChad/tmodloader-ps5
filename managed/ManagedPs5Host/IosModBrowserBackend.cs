@@ -45,17 +45,7 @@ public static class IosModBrowserBackend
 
     public static void AttachLauncherSteamSession()
     {
-        SteamManager? carried = SteamBridge.TakeSteamManagerForGame(
-            Log,
-            prog => s_activeProgressCb?.Invoke((float)Math.Clamp(prog.Fraction, 0.0, 1.0))
-        );
-        if (carried != null)
-        {
-            lock (s_steamLock)
-            {
-                s_browserSteam = carried;
-            }
-        }
+        // On PS5, SteamManager is lazily initialized from /data/tmodloader saved refresh token when needed.
     }
 
     public static void Install(

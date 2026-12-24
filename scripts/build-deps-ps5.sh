@@ -275,6 +275,10 @@ cmake -S "$SRC_DIR/FNA3D" -B "$BUILD_DIR/FNA3D" -G Ninja \
     -DSDL3_LIBRARIES="$INSTALL_DIR/lib/libSDL3.a"
 cmake --build "$BUILD_DIR/FNA3D" -j"$(nproc)"
 cp "$(find "$BUILD_DIR/FNA3D" -name 'libFNA3D*.a' -type f | head -n 1)" "$INSTALL_DIR/lib/libFNA3D.a"
+MOJO_A="$(find "$BUILD_DIR/FNA3D" -name 'libmojoshader*.a' -type f | head -n 1 || true)"
+if [ -n "$MOJO_A" ]; then
+    cp "$MOJO_A" "$INSTALL_DIR/lib/libmojoshader.a"
+fi
 cp "$SRC_DIR/FNA3D/include/FNA3D.h" "$SRC_DIR/FNA3D/include/FNA3D_Image.h" "$INSTALL_DIR/include/"
 
 echo "==> 4/4 Building FAudio ($FAUDIO_TAG) static library..."
