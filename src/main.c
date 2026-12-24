@@ -418,7 +418,6 @@ int main(int argc, char **argv) {
     setenv("SDL_AUDIO_DRIVER", "ps5", 1);
     setenv("FNA3D_FORCE_DRIVER", "SDL", 1);
     setenv("SDL_GPU_DRIVER", "vulkan", 1);
-    setenv("RADV_DEBUG", "nodcc", 1); /* Avoid RDNA2 DCC metadata bloat across 25,000+ 2D mod sprites */
     setenv("MESA_SHADER_CACHE_DIR", "/app0/radv-shader-cache", 1);
 
     int tpa_count = 0;

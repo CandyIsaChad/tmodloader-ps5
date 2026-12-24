@@ -1028,12 +1028,26 @@ int32_t __wrap_sceKernelReleaseDirectMemory(int64_t physical_start, size_t lengt
     return rc;
 }
 
-/* Recycle SDL_GPU Vulkan upload transfer buffers synchronously during texture-upload bursts
- * so FNA3D's 16 MiB staging ring cannot cycle out gigabytes of 64 MiB VkDeviceMemory blocks
- * while loading 25,000+ modded textures. Gameplay frames with 0 uploads take the non-blocking path. */
+/* Recycle SDL_GPU Vulkan upload transfer buffers synchronously ONLY during massive
+ * texture-upload bursts (e.g. 25,000+ modded textures during mod load) so FNA3D's 16 MiB
+ * staging ring cannot cycle out gigabytes of 64 MiB VkDeviceMemory blocks.
+ * Normal gameplay frames (1-5 small dynamic lighting/map uploads per frame) take the
+ * non-blocking async path with ZERO GPU stalls! */
+typedef struct {
+    void *texture;
+    uint32_t mip_level;
+    uint32_t layer;
+    uint32_t x;
+    uint32_t y;
+    uint32_t z;
+    uint32_t w;
+    uint32_t h;
+    uint32_t d;
+} ps5_sdl_tex_region_t;
+
 extern void *__real_SDL_AcquireGPUCommandBuffer(void *device);
 extern void  __real_SDL_DestroyGPUDevice(void *device);
-extern void  __real_SDL_UploadToGPUTexture(void *copy_pass, const void *src, const void *dst, bool cycle);
+extern void  __real_SDL_UploadToGPUTexture(void *copy_pass, const void *src, const ps5_sdl_tex_region_t *dst, bool cycle);
 extern bool  __real_SDL_SubmitGPUCommandBuffer(void *cmdbuf);
 extern void *SDL_SubmitGPUCommandBufferAndAcquireFence(void *cmdbuf);
 extern bool  SDL_WaitForGPUFences(void *device, bool wait_all, void *const *fences, uint32_t num_fences);
@@ -1041,6 +1055,7 @@ extern void  SDL_ReleaseGPUFence(void *device, void *fence);
 
 static void *volatile g_sdl_gpu_device = NULL;
 static volatile uint32_t g_gpu_tex_uploads_pending = 0;
+static volatile uint64_t g_gpu_upload_bytes_since_wait = 0;
 
 void *__wrap_SDL_AcquireGPUCommandBuffer(void *device) {
     g_sdl_gpu_device = device;
@@ -1051,12 +1066,18 @@ void __wrap_SDL_DestroyGPUDevice(void *device) {
     if (g_sdl_gpu_device == device) {
         g_sdl_gpu_device = NULL;
         g_gpu_tex_uploads_pending = 0;
+        g_gpu_upload_bytes_since_wait = 0;
     }
     __real_SDL_DestroyGPUDevice(device);
 }
 
-void __wrap_SDL_UploadToGPUTexture(void *copy_pass, const void *src, const void *dst, bool cycle) {
+void __wrap_SDL_UploadToGPUTexture(void *copy_pass, const void *src, const ps5_sdl_tex_region_t *dst, bool cycle) {
     __sync_add_and_fetch(&g_gpu_tex_uploads_pending, 1);
+    uint64_t est = 65536ULL;
+    if (dst && dst->w > 0 && dst->h > 0) {
+        est = (uint64_t)dst->w * (uint64_t)dst->h * 4ULL;
+    }
+    __sync_add_and_fetch(&g_gpu_upload_bytes_since_wait, est);
     __real_SDL_UploadToGPUTexture(copy_pass, src, dst, cycle);
 }
 
@@ -1064,16 +1085,188 @@ bool __wrap_SDL_SubmitGPUCommandBuffer(void *cmdbuf) {
     void *dev = g_sdl_gpu_device;
     uint32_t uploads = __sync_lock_test_and_set(&g_gpu_tex_uploads_pending, 0);
     if (uploads > 0 && dev != NULL) {
-        void *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmdbuf);
-        if (fence != NULL) {
-            __sync_add_and_fetch(&g_gpu_wait_cnt, 1);
-            (void)SDL_WaitForGPUFences(dev, true, &fence, 1);
-            SDL_ReleaseGPUFence(dev, fence);
-            return true;
+        uint64_t pending_bytes = __sync_add_and_fetch(&g_gpu_upload_bytes_since_wait, 0);
+        if (uploads >= 48 || pending_bytes >= (32ULL * 1024 * 1024)) {
+            __sync_lock_test_and_set(&g_gpu_upload_bytes_since_wait, 0);
+            void *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmdbuf);
+            if (fence != NULL) {
+                __sync_add_and_fetch(&g_gpu_wait_cnt, 1);
+                (void)SDL_WaitForGPUFences(dev, true, &fence, 1);
+                SDL_ReleaseGPUFence(dev, fence);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
     return __real_SDL_SubmitGPUCommandBuffer(cmdbuf);
+}
+
+/*
+ * PS5 USB Keyboard multi-port + launcher-handoff + focus shim.
+ * SDL_ps5video.c opens only index 0 and closes it when the launcher calls SDL_Quit().
+ * Real USB keyboards on PS5 (especially multi-interface / hub / NKRO keyboards) often
+ * appear on index 1..3, and reopening across SDL_Quit/SDL_Init can lose focus.
+ * We open all 4 indices (0..3) once, keep them open for the lifetime of the process,
+ * poll all open indices in sceKeyboardRead, and ensure SDL3 keyboard focus is active.
+ */
+typedef struct {
+    uint64_t time;
+    uint8_t  intercepted;
+    uint8_t  reserved0[7];
+    uint8_t  connected;
+    uint8_t  reserved1[3];
+    int32_t  length;
+    uint32_t leds;
+    uint32_t modifiers;
+    uint16_t keys[16];
+    uint8_t  reserved2[32];
+} ps5_kb_pkt_shim_t;
+
+extern int __real_sceKeyboardOpen(int32_t user_id, int32_t type, int32_t index, const void *params);
+extern int __real_sceKeyboardRead(int32_t handle, void *packets, int32_t count);
+extern int __real_sceKeyboardClose(int32_t handle);
+extern void __real_SDL_SendKeyboardKey(uint64_t timestamp, uint32_t kb_id, int rawcode, int scancode, bool down);
+extern void *SDL_GetKeyboardFocus(void);
+extern void *SDL_GetMouseFocus(void);
+extern void **SDL_GetWindows(int *count);
+extern bool SDL_SetKeyboardFocus(void *window);
+extern void SDL_free(void *mem);
+
+static pthread_mutex_t g_kb_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_kb_handles[4] = { -1, -1, -1, -1 };
+static ps5_kb_pkt_shim_t g_kb_last[4];
+static int g_kb_inited = 0;
+static int g_kb_pkt_logged = 0;
+static int g_kb_key_logged = 0;
+
+static void ps5_ensure_sdl_kb_focus(void) {
+    if (SDL_GetKeyboardFocus() != NULL) return;
+    void *win = SDL_GetMouseFocus();
+    if (!win) {
+        int cnt = 0;
+        void **wins = SDL_GetWindows(&cnt);
+        if (wins) {
+            if (cnt > 0) win = wins[0];
+            SDL_free(wins);
+        }
+    }
+    if (win) {
+        (void)SDL_SetKeyboardFocus(win);
+    }
+}
+
+int __wrap_sceKeyboardOpen(int32_t user_id, int32_t type, int32_t index, const void *params) {
+    pthread_mutex_lock(&g_kb_lock);
+    if (!g_kb_inited) {
+        g_kb_inited = 1;
+        memset(g_kb_last, 0, sizeof(g_kb_last));
+        uint64_t zparam = 0;
+        const void *p = params ? params : &zparam;
+        for (int i = 0; i < 4; i++) {
+            int h = __real_sceKeyboardOpen(user_id, type, i, p);
+            if (h < 0 && p != NULL) {
+                h = __real_sceKeyboardOpen(user_id, type, i, NULL);
+            }
+            g_kb_handles[i] = h;
+        }
+        char buf[224];
+        snprintf(buf, sizeof(buf),
+                 "[KB] sceKeyboardOpen(user=%d type=%d): h0=0x%x h1=0x%x h2=0x%x h3=0x%x",
+                 user_id, type,
+                 (unsigned)g_kb_handles[0], (unsigned)g_kb_handles[1],
+                 (unsigned)g_kb_handles[2], (unsigned)g_kb_handles[3]);
+        tml_ps5_log(buf);
+    }
+    int ret = (index >= 0 && index < 4 && g_kb_handles[index] >= 0) ? g_kb_handles[index] : -1;
+    if (ret < 0) {
+        for (int i = 0; i < 4; i++) {
+            if (g_kb_handles[i] >= 0) { ret = g_kb_handles[i]; break; }
+        }
+    }
+    pthread_mutex_unlock(&g_kb_lock);
+    return ret;
+}
+
+int __wrap_sceKeyboardClose(int32_t handle) {
+    /* Keep handles alive across launcher -> tModLoader SDL_Quit/SDL_Init handoff */
+    (void)handle;
+    return 0;
+}
+
+int __wrap_sceKeyboardRead(int32_t handle, void *packets, int32_t count) {
+    if (!packets || count <= 0) return 0;
+    if (!g_kb_inited && handle >= 0) {
+        return __real_sceKeyboardRead(handle, packets, count);
+    }
+    ps5_kb_pkt_shim_t *out = (ps5_kb_pkt_shim_t *)packets;
+    int any_update = 0;
+
+    /* Poll all open keyboard indices (0..3) and update per-port latest state.
+     * Emit ONE merged packet uniting keys/modifiers across all connected ports so
+     * an idle secondary HID interface (e.g. a gaming mouse's macro keyboard on h0)
+     * never clobbers/releases keys held on the actual USB keyboard (e.g. h1). */
+    for (int idx = 0; idx < 4; idx++) {
+        int h = g_kb_handles[idx];
+        if (h < 0) continue;
+        ps5_kb_pkt_shim_t tmp[16];
+        int n = __real_sceKeyboardRead(h, tmp, 16);
+        if (n <= 0) continue;
+        for (int j = 0; j < n; j++) {
+            if (g_kb_pkt_logged < 4 && (tmp[j].connected || tmp[j].length > 0 || tmp[j].modifiers != 0)) {
+                g_kb_pkt_logged++;
+                char buf[256];
+                snprintf(buf, sizeof(buf),
+                         "[KB] idx=%d pkt: conn=%u int=%u len=%d mods=0x%x leds=0x%x k0=0x%x k1=0x%x",
+                         idx, (unsigned)tmp[j].connected, (unsigned)tmp[j].intercepted,
+                         tmp[j].length, (unsigned)tmp[j].modifiers, (unsigned)tmp[j].leds,
+                         (unsigned)tmp[j].keys[0], (unsigned)tmp[j].keys[1]);
+                tml_ps5_log(buf);
+            }
+            g_kb_last[idx] = tmp[j];
+            any_update = 1;
+        }
+    }
+    if (!any_update) return 0;
+
+    ps5_kb_pkt_shim_t merged;
+    memset(&merged, 0, sizeof(merged));
+    for (int idx = 0; idx < 4; idx++) {
+        const ps5_kb_pkt_shim_t *p = &g_kb_last[idx];
+        if (!p->connected) continue;
+        merged.connected = 1;
+        if (p->time > merged.time) merged.time = p->time;
+        merged.modifiers |= p->modifiers;
+        merged.leds |= p->leds;
+        int len = p->length;
+        if (len > 16) len = 16;
+        for (int k = 0; k < len; k++) {
+            uint16_t key = p->keys[k];
+            if ((key & 0xFFu) < 4u) continue;
+            int dup = 0;
+            for (int m = 0; m < merged.length; m++) {
+                if (merged.keys[m] == key) { dup = 1; break; }
+            }
+            if (!dup && merged.length < 16) {
+                merged.keys[merged.length++] = key;
+            }
+        }
+    }
+    if (!merged.connected) return 0;
+    ps5_ensure_sdl_kb_focus();
+    out[0] = merged;
+    return 1;
+}
+
+void __wrap_SDL_SendKeyboardKey(uint64_t timestamp, uint32_t kb_id, int rawcode, int scancode, bool down) {
+    ps5_ensure_sdl_kb_focus();
+    if (down && g_kb_key_logged < 5) {
+        g_kb_key_logged++;
+        char buf[160];
+        snprintf(buf, sizeof(buf), "[KB] SDL_SendKeyboardKey(sc=%d down=%d focus=%p)",
+                 scancode, (int)down, SDL_GetKeyboardFocus());
+        tml_ps5_log(buf);
+    }
+    __real_SDL_SendKeyboardKey(timestamp, kb_id, rawcode, scancode, down);
 }
 
 extern int32_t __real_sceKernelMprotect(const void *address, size_t length, int protection);
@@ -1119,9 +1312,15 @@ int32_t __wrap_sceKernelMprotect(const void *address, size_t length, int protect
 extern void *__real_ps5_vmem_reserve(void *preferred_addr, size_t size, size_t alignment, uintptr_t near_anchor);
 extern void *__real_ps5_vmem_reserve_in_range(uintptr_t range_start, uintptr_t range_end, size_t size);
 extern bool  __real_ps5_vmem_commit(void *addr, size_t size, int posix_prot);
+extern bool  __real_ps5_vmem_decommit(void *addr, size_t size);
+extern bool  __real_ps5_vmem_release(void *addr, size_t size);
+
+static pthread_mutex_t g_vmem_shim_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void *__wrap_ps5_vmem_reserve(void *preferred_addr, size_t size, size_t alignment, uintptr_t near_anchor) {
+    pthread_mutex_lock(&g_vmem_shim_lock);
     void *p = __real_ps5_vmem_reserve(preferred_addr, size, alignment, near_anchor);
+    pthread_mutex_unlock(&g_vmem_shim_lock);
     if (!p) {
         char buf[192];
         snprintf(buf, sizeof(buf), "[SHIM] ps5_vmem_reserve(pref=%p, sz=0x%zx, align=0x%zx, anchor=0x%lx) FAILED errno=%d",
@@ -1132,7 +1331,9 @@ void *__wrap_ps5_vmem_reserve(void *preferred_addr, size_t size, size_t alignmen
 }
 
 void *__wrap_ps5_vmem_reserve_in_range(uintptr_t range_start, uintptr_t range_end, size_t size) {
+    pthread_mutex_lock(&g_vmem_shim_lock);
     void *p = __real_ps5_vmem_reserve_in_range(range_start, range_end, size);
+    pthread_mutex_unlock(&g_vmem_shim_lock);
     if (!p) {
         char buf[192];
         snprintf(buf, sizeof(buf), "[SHIM] ps5_vmem_reserve_in_range([0x%lx..0x%lx), sz=0x%zx) FAILED errno=%d",
@@ -1143,7 +1344,9 @@ void *__wrap_ps5_vmem_reserve_in_range(uintptr_t range_start, uintptr_t range_en
 }
 
 bool __wrap_ps5_vmem_commit(void *addr, size_t size, int posix_prot) {
+    pthread_mutex_lock(&g_vmem_shim_lock);
     bool ok = __real_ps5_vmem_commit(addr, size, posix_prot);
+    pthread_mutex_unlock(&g_vmem_shim_lock);
     if (!ok) {
         char buf[192];
         snprintf(buf, sizeof(buf), "[SHIM] ps5_vmem_commit(addr=%p, sz=0x%zx, prot=0x%x) FAILED errno=%d",
@@ -1153,12 +1356,25 @@ bool __wrap_ps5_vmem_commit(void *addr, size_t size, int posix_prot) {
     return ok;
 }
 
-/* Safe ps5_vmem_decommit: zero committed writable pages in-place without
- * unmapping/re-reserving VA holes mid-reservation (prevents cross-thread VA
- * aliasing under heavy GC/allocation; PS5 has 11.4 GiB direct memory). */
+bool __wrap_ps5_vmem_release(void *addr, size_t size) {
+    pthread_mutex_lock(&g_vmem_shim_lock);
+    bool ok = __real_ps5_vmem_release(addr, size);
+    pthread_mutex_unlock(&g_vmem_shim_lock);
+    return ok;
+}
+
+/* Reclaim freed GC-heap Direct Memory (>= 0x2000000000ULL) back to PS5 OS under
+ * g_vmem_shim_lock so heavy modpacks + large worlds never strand ~2 GiB of dead GC pages.
+ * Low-address/JIT reservations (< 0x2000000000ULL) still zero in-place for safety. */
 bool __wrap_ps5_vmem_decommit(void *addr, size_t size) {
     if (!addr || size == 0) return true;
     uintptr_t cur = (uintptr_t)addr;
+    if (cur >= 0x2000000000ULL && size >= 0x10000ULL) {
+        pthread_mutex_lock(&g_vmem_shim_lock);
+        bool ok = __real_ps5_vmem_decommit(addr, size);
+        pthread_mutex_unlock(&g_vmem_shim_lock);
+        return ok;
+    }
     uintptr_t end = cur + size;
     while (cur < end) {
         void *qstart = NULL;

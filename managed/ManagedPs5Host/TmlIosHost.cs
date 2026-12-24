@@ -88,9 +88,13 @@ public static class TmlIosHost
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void NativeAutoreleasePopDelegate(IntPtr pool);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NativeBc3ScopeDelegate(int delta);
+
     private static NativeGetScreenPixelsDelegate? s_getScreenPixelsFn;
     private static NativeGetAvailableMemoryMbDelegate? s_getAvailMemMbFn;
     private static NativeTrimMemoryDelegate? s_trimNativeMemFn;
+    private static NativeBc3ScopeDelegate? s_bc3StaticScopeFn;
 
     private static void ResolveMainBinaryExports()
     {
@@ -108,6 +112,10 @@ public static class TmlIosHost
             if (s_trimNativeMemFn == null && NativeLibrary.TryGetExport(main, "tml_trim_native_memory", out IntPtr pTrim))
             {
                 s_trimNativeMemFn = Marshal.GetDelegateForFunctionPointer<NativeTrimMemoryDelegate>(pTrim);
+            }
+            if (s_bc3StaticScopeFn == null && NativeLibrary.TryGetExport(main, "ps5_bc3_set_static_scope", out IntPtr pBc3))
+            {
+                s_bc3StaticScopeFn = Marshal.GetDelegateForFunctionPointer<NativeBc3ScopeDelegate>(pBc3);
             }
         }
         catch (Exception ex)
@@ -784,6 +792,7 @@ public static class TmlIosHost
 
         // 9c. Zero-extra-FD asset streaming for .tmod (RandomAccess.Read/pread) and vanilla .xnb content sources.
         InstallZeroFdAssetStreamingHooks(tml);
+        InstallStaticTextureBc3ScopeHooks();
 
         // 10. Unlock native iPad Retina resolutions via FNA & Main hooks.
         InstallFnaResolutionHooks();
@@ -1023,6 +1032,132 @@ public static class TmlIosHost
         }
     }
 
+    private static volatile bool s_mainLoadContentDone;
+    private static void Bc3ScopeEnter() => s_bc3StaticScopeFn?.Invoke(1);
+    private static void Bc3ScopeExit() => s_bc3StaticScopeFn?.Invoke(-1);
+
+    private static void InstallStaticTextureBc3ScopeHooks()
+    {
+        if (s_bc3StaticScopeFn == null) return;
+        try
+        {
+            int hooked = 0;
+            Assembly? reLogicAsm = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => string.Equals(a.GetName().Name, "ReLogic", StringComparison.OrdinalIgnoreCase));
+            Assembly? fnaAsm = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => string.Equals(a.GetName().Name, "FNA", StringComparison.OrdinalIgnoreCase));
+
+            // 1. ReLogic.Content.AssetRepository.TransferCompletedAssets() — executes ALL async/mod
+            //    static texture creations (RawImgReader, PngReader, NotQuiteNitrate.FastRawimgReader)
+            //    on the main thread. Gated on s_mainLoadContentDone so 100% of vanilla Terraria
+            //    fonts, UI, cursors, and all dynamic new Texture2D(...) stay lossless RGBA8!
+            Type? assetRepoType = reLogicAsm?.GetType("ReLogic.Content.AssetRepository", throwOnError: false);
+            if (assetRepoType != null)
+            {
+                MethodInfo? transferMi = assetRepoType.GetMethod(
+                    "TransferCompletedAssets",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null,
+                    Type.EmptyTypes,
+                    null);
+                if (transferMi != null)
+                {
+                    if (transferMi.ReturnType == typeof(bool))
+                    {
+                        AddHook(transferMi, new Func<Func<object, bool>, object, bool>((orig, self) =>
+                        {
+                            if (s_mainLoadContentDone)
+                            {
+                                Bc3ScopeEnter();
+                                try { return orig(self); }
+                                finally { Bc3ScopeExit(); }
+                            }
+                            return orig(self);
+                        }), "AssetRepository.TransferCompletedAssets (BC3 scope)");
+                    }
+                    else
+                    {
+                        AddHook(transferMi, new Action<Action<object>, object>((orig, self) =>
+                        {
+                            if (s_mainLoadContentDone)
+                            {
+                                Bc3ScopeEnter();
+                                try { orig(self); }
+                                finally { Bc3ScopeExit(); }
+                            }
+                            else
+                            {
+                                orig(self);
+                            }
+                        }), "AssetRepository.TransferCompletedAssets (BC3 scope)");
+                    }
+                    hooked++;
+                }
+
+                // Also wrap synchronous AssetRepository.LoadImmediate / ProcessLoadedAssets if present
+                foreach (MethodInfo m in assetRepoType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                {
+                    if (m.Name == "TransferAllAssets" && m.GetParameters().Length == 0 && m.ReturnType == typeof(void))
+                    {
+                        AddHook(m, new Action<Action<object>, object>((orig, self) =>
+                        {
+                            if (s_mainLoadContentDone)
+                            {
+                                Bc3ScopeEnter();
+                                try { orig(self); }
+                                finally { Bc3ScopeExit(); }
+                            }
+                            else
+                            {
+                                orig(self);
+                            }
+                        }), "AssetRepository.TransferAllAssets (BC3 scope)");
+                        hooked++;
+                    }
+                }
+            }
+
+            // 2. Direct Texture2D.FromStream overloads (used by Calamity/Infernum/Wrath of the Gods)
+            Type? tex2dType = fnaAsm?.GetType("Microsoft.Xna.Framework.Graphics.Texture2D", throwOnError: false);
+            if (tex2dType != null)
+            {
+                foreach (MethodInfo m in tex2dType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+                {
+                    if (m.Name != "FromStream") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 2)
+                    {
+                        AddHook(m, new Func<Func<object, Stream, object>, object, Stream, object>((orig, gd, stream) =>
+                        {
+                            if (!s_mainLoadContentDone) return orig(gd, stream);
+                            Bc3ScopeEnter();
+                            try { return orig(gd, stream); }
+                            finally { Bc3ScopeExit(); }
+                        }), "Texture2D.FromStream(2) (BC3 scope)");
+                        hooked++;
+                    }
+                    else if (ps.Length == 5)
+                    {
+                        AddHook(m, new Func<Func<object, Stream, int, int, bool, object>, object, Stream, int, int, bool, object>((orig, gd, stream, w, h, zoom) =>
+                        {
+                            if (!s_mainLoadContentDone) return orig(gd, stream, w, h, zoom);
+                            Bc3ScopeEnter();
+                            try { return orig(gd, stream, w, h, zoom); }
+                            finally { Bc3ScopeExit(); }
+                        }), "Texture2D.FromStream(5) (BC3 scope)");
+                        hooked++;
+                    }
+                }
+            }
+
+            Log($"[TmlHost] Installed {hooked} static-texture BC3 scope hooks (AssetRepository + Texture2D.FromStream; fonts & dynamic textures lossless RGBA8).");
+        }
+        catch (Exception ex)
+        {
+            Log($"[TmlHost] Warning: Failed to install static-texture BC3 scope hooks: {ex.Message}");
+        }
+    }
+
     private static void InstallFnaResolutionHooks()
     {
         s_mainType = s_tmlAssembly?.GetType("Terraria.Main", throwOnError: false);
@@ -1160,6 +1295,7 @@ public static class TmlIosHost
             {
                 long t0 = Environment.TickCount64;
                 orig(self);
+                s_mainLoadContentDone = true;
                 Log($"[TmlHost] Main.LoadContent() completed in {Environment.TickCount64 - t0} ms.");
             }), "Main.LoadContent (timing)");
         }
