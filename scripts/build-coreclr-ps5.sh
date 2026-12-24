@@ -27,18 +27,25 @@ PS5_CC="$(command -v clang)"
 PS5_CXX="$(command -v clang++)"
 PS5_AR="$(command -v llvm-ar)"
 PS5_RANLIB="$(command -v llvm-ranlib)"
-PS5_CFLAGS="-target x86_64-sie-ps5 -isysroot $SDK -isystem $SDK/target/include -fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -fvisibility-nodllstorageclass=default -D__FreeBSD__=12 -D__PROSPERO__=1 -O2 -fPIC"
+PS5_CFLAGS="-target x86_64-sie-ps5 -isysroot $SDK -isystem $SDK/target/include -fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -fvisibility-nodllstorageclass=default -O2 -fPIC"
 
 echo "==> 2/5 Building static zlib $ZLIB_VER for x86_64-sie-ps5..."
 if [ ! -f "$ROOTFS/usr/local/lib/libz.a" ]; then
     mkdir -p "$WORK_DIR/zlib"
     curl -fsSL "https://github.com/madler/zlib/releases/download/v${ZLIB_VER}/zlib-${ZLIB_VER}.tar.gz" | tar -xz -C "$WORK_DIR/zlib"
-    (
-        cd "$WORK_DIR/zlib/zlib-${ZLIB_VER}"
-        CC="$PS5_CC" CFLAGS="$PS5_CFLAGS" AR="$PS5_AR" RANLIB="$PS5_RANLIB" ./configure --static --prefix="$ROOTFS/usr/local"
-        make -j"$(nproc)" libz.a
-        make install
-    )
+    cmake -S "$WORK_DIR/zlib/zlib-${ZLIB_VER}" -B "$WORK_DIR/zlib/build" -G Ninja \
+        -DCMAKE_SYSTEM_NAME=FreeBSD \
+        -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+        -DCMAKE_C_COMPILER="$PS5_CC" \
+        -DCMAKE_AR="$PS5_AR" \
+        -DCMAKE_RANLIB="$PS5_RANLIB" \
+        -DCMAKE_C_FLAGS="$PS5_CFLAGS" \
+        -DCMAKE_INSTALL_PREFIX="$ROOTFS/usr/local" \
+        -DZLIB_BUILD_TESTING=OFF \
+        -DZLIB_BUILD_SHARED=OFF \
+        -DZLIB_BUILD_STATIC=ON
+    cmake --build "$WORK_DIR/zlib/build" -j"$(nproc)"
+    cmake --install "$WORK_DIR/zlib/build"
 fi
 
 echo "==> 3/5 Building static OpenSSL $OPENSSL_VER for x86_64-sie-ps5..."
