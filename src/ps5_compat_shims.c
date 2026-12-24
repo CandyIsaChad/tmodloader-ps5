@@ -892,6 +892,76 @@ extern void tml_ps5_log(const char *msg);
 extern int32_t __real_sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end,
                                                     size_t length, size_t alignment,
                                                     int memory_type, int64_t *physical_start);
+extern int32_t __real_sceKernelReleaseDirectMemory(int64_t physical_start, size_t length);
+
+static uint64_t g_dmem_live_total = 0;
+static uint64_t g_dmem_live_2m = 0;
+static uint64_t g_dmem_live_64k = 0;
+static uint64_t g_dmem_alloc_cnt = 0;
+static uint64_t g_dmem_free_cnt = 0;
+static uint64_t g_dmem_free_bytes = 0;
+static uint64_t g_dmem_next_log = 512ULL * 1024 * 1024;
+static int g_dmem_fail_log_n = 0;
+
+static uint64_t g_gpu_tex_cnt = 0;
+static uint64_t g_gpu_tex_raw_bytes = 0;
+static uint64_t g_gpu_tex_gt2m_cnt = 0;
+static uint32_t g_gpu_tex_max_w = 0, g_gpu_tex_max_h = 0;
+static uint64_t g_gpu_tb_cnt = 0, g_gpu_tb_bytes = 0;
+static uint64_t g_gpu_buf_cnt = 0, g_gpu_buf_bytes = 0;
+static uint64_t g_gpu_wait_cnt = 0;
+
+typedef struct {
+    int type;
+    int format;
+    uint32_t usage;
+    uint32_t width;
+    uint32_t height;
+    uint32_t layer_count_or_depth;
+    uint32_t num_levels;
+    int sample_count;
+    uint32_t props;
+} ps5_sdl_tex_info_t;
+
+typedef struct {
+    uint32_t usage;
+    uint32_t size;
+    uint32_t props;
+} ps5_sdl_buf_info_t;
+
+extern void *__real_SDL_CreateGPUTexture(void *device, const ps5_sdl_tex_info_t *info);
+extern void *__real_SDL_CreateGPUTransferBuffer(void *device, const ps5_sdl_buf_info_t *info);
+extern void *__real_SDL_CreateGPUBuffer(void *device, const ps5_sdl_buf_info_t *info);
+
+void *__wrap_SDL_CreateGPUTexture(void *device, const ps5_sdl_tex_info_t *info) {
+    if (info) {
+        uint64_t raw = (uint64_t)info->width * (uint64_t)info->height * 4ULL *
+                       (info->layer_count_or_depth ? info->layer_count_or_depth : 1ULL);
+        __sync_add_and_fetch(&g_gpu_tex_cnt, 1);
+        __sync_add_and_fetch(&g_gpu_tex_raw_bytes, raw);
+        if (raw > 2ULL * 1024 * 1024) __sync_add_and_fetch(&g_gpu_tex_gt2m_cnt, 1);
+        if (info->width > g_gpu_tex_max_w) g_gpu_tex_max_w = info->width;
+        if (info->height > g_gpu_tex_max_h) g_gpu_tex_max_h = info->height;
+    }
+    return __real_SDL_CreateGPUTexture(device, info);
+}
+
+void *__wrap_SDL_CreateGPUTransferBuffer(void *device, const ps5_sdl_buf_info_t *info) {
+    if (info) {
+        __sync_add_and_fetch(&g_gpu_tb_cnt, 1);
+        __sync_add_and_fetch(&g_gpu_tb_bytes, (uint64_t)info->size);
+    }
+    return __real_SDL_CreateGPUTransferBuffer(device, info);
+}
+
+void *__wrap_SDL_CreateGPUBuffer(void *device, const ps5_sdl_buf_info_t *info) {
+    if (info) {
+        __sync_add_and_fetch(&g_gpu_buf_cnt, 1);
+        __sync_add_and_fetch(&g_gpu_buf_bytes, (uint64_t)info->size);
+    }
+    return __real_SDL_CreateGPUBuffer(device, info);
+}
+
 int32_t __wrap_sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end,
                                              size_t length, size_t alignment,
                                              int memory_type, int64_t *physical_start) {
@@ -900,10 +970,147 @@ int32_t __wrap_sceKernelAllocateDirectMemory(int64_t search_start, int64_t searc
     }
     int32_t rc = __real_sceKernelAllocateDirectMemory(search_start, search_end, length, alignment,
                                                       memory_type, physical_start);
-    if (rc != 0) {
-        char buf[192];
-        snprintf(buf, sizeof(buf), "[SHIM] sceKernelAllocateDirectMemory(len=0x%zx, align=0x%zx, type=%d) FAILED rc=0x%x",
-                 length, alignment, memory_type, (unsigned)rc);
+    if (rc == 0) {
+        uint64_t tot = __sync_add_and_fetch(&g_dmem_live_total, (uint64_t)length);
+        __sync_add_and_fetch(&g_dmem_alloc_cnt, 1);
+        if (alignment >= 0x200000) {
+            __sync_add_and_fetch(&g_dmem_live_2m, (uint64_t)length);
+        } else {
+            __sync_add_and_fetch(&g_dmem_live_64k, (uint64_t)length);
+        }
+        if (tot >= g_dmem_next_log) {
+            g_dmem_next_log = tot + (1024ULL * 1024 * 1024);
+            char buf[320];
+            snprintf(buf, sizeof(buf),
+                     "[DMEM] live=%lluM (2M=%lluM small=%lluM freed=%lluM) | tex=%llu(raw=%lluM >2M=%llu max=%ux%u) tb=%llu(%lluM) buf=%llu(%lluM) waits=%llu | last=0x%zx/0x%zx",
+                     (unsigned long long)(tot >> 20),
+                     (unsigned long long)(g_dmem_live_2m >> 20),
+                     (unsigned long long)(g_dmem_live_64k >> 20),
+                     (unsigned long long)(g_dmem_free_bytes >> 20),
+                     (unsigned long long)g_gpu_tex_cnt,
+                     (unsigned long long)(g_gpu_tex_raw_bytes >> 20),
+                     (unsigned long long)g_gpu_tex_gt2m_cnt,
+                     g_gpu_tex_max_w, g_gpu_tex_max_h,
+                     (unsigned long long)g_gpu_tb_cnt, (unsigned long long)(g_gpu_tb_bytes >> 20),
+                     (unsigned long long)g_gpu_buf_cnt, (unsigned long long)(g_gpu_buf_bytes >> 20),
+                     (unsigned long long)g_gpu_wait_cnt,
+                     length, alignment);
+            tml_ps5_log(buf);
+        }
+    } else if (g_dmem_fail_log_n < 4) {
+        g_dmem_fail_log_n++;
+        char buf[320];
+        snprintf(buf, sizeof(buf),
+                 "[SHIM] AllocDMEM(len=0x%zx align=0x%zx) FAIL rc=0x%x | live=%lluM (2M=%lluM small=%lluM) | tex=%llu(raw=%lluM >2M=%llu max=%ux%u) tb=%llu(%lluM) buf=%llu(%lluM) waits=%llu",
+                 length, alignment, (unsigned)rc,
+                 (unsigned long long)(g_dmem_live_total >> 20),
+                 (unsigned long long)(g_dmem_live_2m >> 20),
+                 (unsigned long long)(g_dmem_live_64k >> 20),
+                 (unsigned long long)g_gpu_tex_cnt,
+                 (unsigned long long)(g_gpu_tex_raw_bytes >> 20),
+                 (unsigned long long)g_gpu_tex_gt2m_cnt,
+                 g_gpu_tex_max_w, g_gpu_tex_max_h,
+                 (unsigned long long)g_gpu_tb_cnt, (unsigned long long)(g_gpu_tb_bytes >> 20),
+                 (unsigned long long)g_gpu_buf_cnt, (unsigned long long)(g_gpu_buf_bytes >> 20),
+                 (unsigned long long)g_gpu_wait_cnt);
+        tml_ps5_log(buf);
+    }
+    return rc;
+}
+
+int32_t __wrap_sceKernelReleaseDirectMemory(int64_t physical_start, size_t length) {
+    int32_t rc = __real_sceKernelReleaseDirectMemory(physical_start, length);
+    if (rc == 0) {
+        __sync_sub_and_fetch(&g_dmem_live_total, (uint64_t)length);
+        __sync_add_and_fetch(&g_dmem_free_cnt, 1);
+        __sync_add_and_fetch(&g_dmem_free_bytes, (uint64_t)length);
+    }
+    return rc;
+}
+
+/* Recycle SDL_GPU Vulkan upload transfer buffers synchronously during texture-upload bursts
+ * so FNA3D's 16 MiB staging ring cannot cycle out gigabytes of 64 MiB VkDeviceMemory blocks
+ * while loading 25,000+ modded textures. Gameplay frames with 0 uploads take the non-blocking path. */
+extern void *__real_SDL_AcquireGPUCommandBuffer(void *device);
+extern void  __real_SDL_DestroyGPUDevice(void *device);
+extern void  __real_SDL_UploadToGPUTexture(void *copy_pass, const void *src, const void *dst, bool cycle);
+extern bool  __real_SDL_SubmitGPUCommandBuffer(void *cmdbuf);
+extern void *SDL_SubmitGPUCommandBufferAndAcquireFence(void *cmdbuf);
+extern bool  SDL_WaitForGPUFences(void *device, bool wait_all, void *const *fences, uint32_t num_fences);
+extern void  SDL_ReleaseGPUFence(void *device, void *fence);
+
+static void *volatile g_sdl_gpu_device = NULL;
+static volatile uint32_t g_gpu_tex_uploads_pending = 0;
+
+void *__wrap_SDL_AcquireGPUCommandBuffer(void *device) {
+    g_sdl_gpu_device = device;
+    return __real_SDL_AcquireGPUCommandBuffer(device);
+}
+
+void __wrap_SDL_DestroyGPUDevice(void *device) {
+    if (g_sdl_gpu_device == device) {
+        g_sdl_gpu_device = NULL;
+        g_gpu_tex_uploads_pending = 0;
+    }
+    __real_SDL_DestroyGPUDevice(device);
+}
+
+void __wrap_SDL_UploadToGPUTexture(void *copy_pass, const void *src, const void *dst, bool cycle) {
+    __sync_add_and_fetch(&g_gpu_tex_uploads_pending, 1);
+    __real_SDL_UploadToGPUTexture(copy_pass, src, dst, cycle);
+}
+
+bool __wrap_SDL_SubmitGPUCommandBuffer(void *cmdbuf) {
+    void *dev = g_sdl_gpu_device;
+    uint32_t uploads = __sync_lock_test_and_set(&g_gpu_tex_uploads_pending, 0);
+    if (uploads > 0 && dev != NULL) {
+        void *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmdbuf);
+        if (fence != NULL) {
+            __sync_add_and_fetch(&g_gpu_wait_cnt, 1);
+            (void)SDL_WaitForGPUFences(dev, true, &fence, 1);
+            SDL_ReleaseGPUFence(dev, fence);
+            return true;
+        }
+        return false;
+    }
+    return __real_SDL_SubmitGPUCommandBuffer(cmdbuf);
+}
+
+extern int32_t __real_sceKernelMprotect(const void *address, size_t length, int protection);
+static int g_kmp_err_log_n = 0;
+int32_t __wrap_sceKernelMprotect(const void *address, size_t length, int protection) {
+    /* CoreCLR shares 64 KiB direct-memory chunks across 16 KiB executable (JIT/stub)
+     * and non-executable (LoaderHeap) pages. When ps5_vmem_commit commits a neighboring
+     * RW 16 KiB page in an already-RWX 64 KiB chunk, it calls sceKernelMprotect(chunk, 64K, RW),
+     * which would strip CPU_EXEC from live JIT code! Preserve CPU_EXEC if already set. */
+    if (protection != 0 && (protection & PS5_KERNEL_PROT_CPU_EXEC) == 0 && address != NULL) {
+        uintptr_t cur = (uintptr_t)address;
+        uintptr_t end = cur + length;
+        while (cur < end) {
+            void *qs = NULL;
+            void *qe = NULL;
+            uint32_t qp = 0;
+            if (sceKernelQueryMemoryProtection((void *)cur, &qs, &qe, &qp) != 0 || (uintptr_t)qe <= cur) {
+                break;
+            }
+            if ((qp & PS5_KERNEL_PROT_CPU_EXEC) != 0) {
+                protection |= PS5_KERNEL_PROT_CPU_EXEC;
+                break;
+            }
+            cur = (uintptr_t)qe;
+        }
+    }
+    int32_t rc = __real_sceKernelMprotect(address, length, protection);
+    if (rc != 0 && g_kmp_err_log_n < 32) {
+        g_kmp_err_log_n++;
+        void *qstart = NULL;
+        void *qend = NULL;
+        uint32_t qprot = 0;
+        int32_t qrc = sceKernelQueryMemoryProtection((void *)address, &qstart, &qend, &qprot);
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "[SHIM] sceKernelMprotect(addr=%p, len=0x%zx, prot=0x%x) FAILED rc=0x%x (q=%d [%p..%p) qprot=0x%x)",
+                 address, length, protection, (unsigned)rc, qrc, qstart, qend, qprot);
         tml_ps5_log(buf);
     }
     return rc;

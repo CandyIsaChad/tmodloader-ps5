@@ -301,15 +301,42 @@ bool ps5_vmem_commit(void* addr, size_t size, int posix_prot) {
 
     size_t first_idx = (cstart - r->base) / kChunkSize;
     size_t last_idx = (cend - r->base) / kChunkSize;
+    uintptr_t pstart = align_down_ptr(uaddr, kPageSize);
+    uintptr_t pend = align_up(uaddr + size, kPageSize);
 
     /* Batch contiguous uncommitted chunks for speed */
     size_t i = first_idx;
     while (i < last_idx) {
         if (r->chunks[i].phys >= 0) {
-            /* Already backed by direct memory — just ensure protection */
-            void* chunk_va = (void*)(r->base + i * kChunkSize);
+            /* Already backed by direct memory — only upgrade protection on the
+             * requested 16 KiB page overlap, and never strip CPU_EXEC from a
+             * chunk shared with live JIT code/stubs. */
             if (ps5_prot != 0) {
-                sceKernelMprotect(chunk_va, kChunkSize, ps5_prot);
+                uintptr_t c_lo = r->base + i * kChunkSize;
+                uintptr_t c_hi = c_lo + kChunkSize;
+                uintptr_t ov_lo = pstart > c_lo ? pstart : c_lo;
+                uintptr_t ov_hi = pend < c_hi ? pend : c_hi;
+                if (ov_hi > ov_lo) {
+                    int eff_prot = ps5_prot;
+                    if ((eff_prot & kProtX) == 0) {
+                        uintptr_t cur = ov_lo;
+                        while (cur < ov_hi) {
+                            void* qs = nullptr;
+                            void* qe = nullptr;
+                            uint32_t qp = 0;
+                            if (sceKernelQueryMemoryProtection((void*)cur, &qs, &qe, &qp) != 0 ||
+                                (uintptr_t)qe <= cur) {
+                                break;
+                            }
+                            if ((qp & kProtX) != 0) {
+                                eff_prot |= kProtX;
+                                break;
+                            }
+                            cur = (uintptr_t)qe;
+                        }
+                    }
+                    sceKernelMprotect((void*)ov_lo, ov_hi - ov_lo, eff_prot);
+                }
             }
             i++;
             continue;

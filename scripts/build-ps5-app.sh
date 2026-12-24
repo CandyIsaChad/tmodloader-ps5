@@ -88,6 +88,8 @@ cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
 cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
     -c "$ROOT/src/ps5_compat_shims.c" -o "$WORK/obj/ps5_compat_shims.o"
 cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
+    -c "$ROOT/src/ps5_bc3_textures.c" -o "$WORK/obj/ps5_bc3_textures.o"
+cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
     -I"$DEPS_DIR/include" \
     -c "$ROOT/src/ps5_launcher_ui.c" -o "$WORK/obj/ps5_launcher_ui.o"
 cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
@@ -138,12 +140,12 @@ EOF
     --wrap=_exit --wrap=exit --wrap=abort \
     --wrap=dlopen --wrap=dlsym --wrap=dlclose --wrap=minipal_getexepath --wrap=sysconf --wrap=ps5_dladdr \
     --wrap=memcpy --wrap=fcntl --wrap=_ZN15VMToOSInterface8OpenFileEPKDsb \
-    --wrap=ps5_getaddrinfo --wrap=ps5_freeaddrinfo --wrap=ps5_readdir --wrap=readdir --wrap=lstat --wrap=chdir --wrap=getcwd --wrap=sceKernelAllocateDirectMemory --wrap=ps5_vmem_reserve --wrap=ps5_vmem_reserve_in_range --wrap=ps5_vmem_commit --wrap=ps5_vmem_decommit --wrap=madvise --wrap=minipal_memory_barrier_process_wide \
+    --wrap=ps5_getaddrinfo --wrap=ps5_freeaddrinfo --wrap=ps5_readdir --wrap=readdir --wrap=lstat --wrap=chdir --wrap=getcwd --wrap=sceKernelAllocateDirectMemory --wrap=sceKernelReleaseDirectMemory --wrap=sceKernelMprotect --wrap=SDL_CreateGPUTexture --wrap=SDL_CreateGPUTransferBuffer --wrap=SDL_CreateGPUBuffer --wrap=SDL_AcquireGPUCommandBuffer --wrap=SDL_DestroyGPUDevice --wrap=SDL_UploadToGPUTexture --wrap=SDL_SubmitGPUCommandBuffer --wrap=FNA3D_CreateTexture2D --wrap=FNA3D_AddDisposeTexture --wrap=FNA3D_SetTextureData2D --wrap=FNA3D_GetTextureData2D --wrap=ps5_vmem_reserve --wrap=ps5_vmem_reserve_in_range --wrap=ps5_vmem_commit --wrap=ps5_vmem_decommit --wrap=madvise --wrap=minipal_memory_barrier_process_wide \
     --wrap=_ZN15GCToOSInterface10DebugBreakEv \
     --version-script "$WORK/gen/ps5-hide-exports.map" --exclude-libs=ALL \
     -e _start -o "$WORK/llvm-pie.elf" \
     "$WORK/obj/app_crt.o" "$WORK/obj/app_cpp_runtime.o" \
-    "$WORK/obj/main.o" "$WORK/obj/ps5_compat_shims.o" "$WORK/obj/ps5_launcher_ui.o" "$WORK/obj/ps5_pinvoke_tables.o" \
+    "$WORK/obj/main.o" "$WORK/obj/ps5_compat_shims.o" "$WORK/obj/ps5_bc3_textures.o" "$WORK/obj/ps5_launcher_ui.o" "$WORK/obj/ps5_pinvoke_tables.o" \
     "$WORK/obj/thunktemplates.S_rodata.o" "$WORK/obj/jithelpers_fastwritebarriers.S_rodata.o" "$WORK/obj/ps5_patchedcode_mirror.o" \
     "$WORK/stubs/libSceAgc.so" "$WORK/stubs/libSceAgcDriver.so" "$WORK/stubs/libSceMouse.so" \
     --start-group \

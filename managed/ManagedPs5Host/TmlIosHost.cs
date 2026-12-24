@@ -3,6 +3,7 @@ using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using System.Collections;
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime;
 using System.Runtime.CompilerServices;
@@ -20,6 +21,8 @@ public static class TmlIosHost
     private delegate void NativeMemoryPressureDelegate(int level);
 
     private static readonly ConcurrentDictionary<(MethodBase Target, MethodInfo Manipulator), byte> s_seenIlHooks = new();
+    private static readonly ConcurrentDictionary<string, byte[]> s_mlcAssemblyBytes = new(StringComparer.Ordinal);
+    private static readonly SemaphoreSlim s_fileOpenGate = new(24, 24);
 
     private static readonly object s_lock = new();
     private static readonly List<Hook> s_hooks = new();
@@ -776,6 +779,12 @@ public static class TmlIosHost
             ResetStaticMembersSafe(type, recursive);
         }), "LoaderUtils.ResetStaticMembers");
 
+        // 9b. Zero-FD MetadataLoadContext during mod sandboxing (prevents EMFILE on 30-50+ modpacks on PS5).
+        InstallMetadataLoadContextFdHooks(tml);
+
+        // 9c. Zero-extra-FD asset streaming for .tmod (RandomAccess.Read/pread) and vanilla .xnb content sources.
+        InstallZeroFdAssetStreamingHooks(tml);
+
         // 10. Unlock native iPad Retina resolutions via FNA & Main hooks.
         InstallFnaResolutionHooks();
 
@@ -784,6 +793,234 @@ public static class TmlIosHost
 
         // 12. In-game ImGui-style debug/mod menu (F10 key; full SP & MP access).
         IosDebugMenu.Install(tml, s_hooks, s_ilHooks, Log, s_tmlDir);
+    }
+
+    private static void InstallMetadataLoadContextFdHooks(Assembly tml)
+    {
+        try
+        {
+            Type? asmMgrType = tml.GetType("Terraria.ModLoader.Core.AssemblyManager", throwOnError: false);
+            if (asmMgrType == null)
+            {
+                Log("[TmlHost] Warning: AssemblyManager not found for MetadataLoadContext FD hooks.");
+                return;
+            }
+
+            MethodInfo? getLoadableTypes = asmMgrType
+                .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                .FirstOrDefault(m => m.Name == "GetLoadableTypes" && m.GetParameters().Length == 2);
+
+            if (getLoadableTypes != null)
+            {
+                Type mlcType = getLoadableTypes.GetParameters()[1].ParameterType;
+                MethodInfo? loadFromPath = mlcType.GetMethod(
+                    "LoadFromAssemblyPath",
+                    BindingFlags.Public | BindingFlags.Instance,
+                    null,
+                    new[] { typeof(string) },
+                    null
+                );
+                MethodInfo? loadFromByteArray = mlcType.GetMethod(
+                    "LoadFromByteArray",
+                    BindingFlags.Public | BindingFlags.Instance,
+                    null,
+                    new[] { typeof(byte[]) },
+                    null
+                );
+
+                if (loadFromPath != null && loadFromByteArray != null)
+                {
+                    AddHook(loadFromPath, new Func<Func<object, string, Assembly>, object, string, Assembly>((orig, self, assemblyPath) =>
+                    {
+                        if (!string.IsNullOrEmpty(assemblyPath))
+                        {
+                            try
+                            {
+                                byte[] bytes = s_mlcAssemblyBytes.GetOrAdd(assemblyPath, static p => File.ReadAllBytes(p));
+                                if (loadFromByteArray.Invoke(self, new object[] { bytes }) is Assembly loaded)
+                                {
+                                    return loaded;
+                                }
+                            }
+                            catch
+                            {
+                                // Fall back to original loader for any edge case.
+                            }
+                        }
+                        return orig(self, assemblyPath);
+                    }), "MetadataLoadContext.LoadFromAssemblyPath (zero-FD cache)");
+                }
+
+                AddHook(getLoadableTypes, new Func<Func<object, object, Dictionary<Assembly, Type[]>>, object, object, Dictionary<Assembly, Type[]>>((orig, modCtx, mlc) =>
+                {
+                    try
+                    {
+                        return orig(modCtx, mlc);
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            (mlc as IDisposable)?.Dispose();
+                        }
+                        catch
+                        {
+                            // Ignore dispose errors.
+                        }
+                    }
+                }), "AssemblyManager.GetLoadableTypes (dispose MLC)");
+            }
+
+            MethodInfo? instantiateMods = asmMgrType
+                .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                .FirstOrDefault(m => m.Name == "InstantiateMods" && m.GetParameters().Length == 2);
+
+            if (instantiateMods != null)
+            {
+                AddHook(instantiateMods, new Func<Func<object, CancellationToken, object>, object, CancellationToken, object>((orig, modsToLoad, token) =>
+                {
+                    try
+                    {
+                        return orig(modsToLoad, token);
+                    }
+                    finally
+                    {
+                        int cached = s_mlcAssemblyBytes.Count;
+                        s_mlcAssemblyBytes.Clear();
+                        if (cached > 0)
+                        {
+                            Log($"[TmlHost] Cleared MetadataLoadContext byte cache ({cached} assemblies, 0 held FDs).");
+                        }
+                    }
+                }), "AssemblyManager.InstantiateMods (clear MLC cache)");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[TmlHost] Warning: Failed to install MetadataLoadContext FD hooks: {ex.Message}");
+        }
+    }
+
+    private static void InstallZeroFdAssetStreamingHooks(Assembly tml)
+    {
+        try
+        {
+            Type? tmodFileType = tml.GetType("Terraria.ModLoader.Core.TmodFile", throwOnError: false);
+            Type? fileEntryType = tmodFileType?.GetNestedType("FileEntry", BindingFlags.Public | BindingFlags.NonPublic);
+            if (tmodFileType != null && fileEntryType != null)
+            {
+                const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                FieldInfo? fileStreamField = tmodFileType.GetField("fileStream", instFlags);
+                FieldInfo? cachedBytesField = fileEntryType.GetField("cachedBytes", instFlags);
+                FieldInfo? offsetField = fileEntryType.GetField("<Offset>k__BackingField", instFlags);
+                FieldInfo? lengthField = fileEntryType.GetField("<Length>k__BackingField", instFlags);
+                FieldInfo? compLenField = fileEntryType.GetField("<CompressedLength>k__BackingField", instFlags);
+                MethodInfo? getStream = tmodFileType.GetMethod("GetStream", instFlags, null, new[] { fileEntryType, typeof(bool) }, null);
+
+                if (getStream != null && fileStreamField != null && cachedBytesField != null &&
+                    offsetField != null && lengthField != null && compLenField != null)
+                {
+                    AddHook(getStream, new Func<Func<object, object, bool, Stream>, object, object, bool, Stream>((orig, self, entry, newFileStream) =>
+                    {
+                        if (newFileStream && entry != null && cachedBytesField.GetValue(entry) == null &&
+                            fileStreamField.GetValue(self) is FileStream fs)
+                        {
+                            try
+                            {
+                                int offset = (int)offsetField.GetValue(entry)!;
+                                int length = (int)lengthField.GetValue(entry)!;
+                                int compLen = (int)compLenField.GetValue(entry)!;
+                                bool isCompressed = compLen != length;
+
+                                byte[] raw = compLen > 0 ? new byte[compLen] : Array.Empty<byte>();
+                                int totalRead = 0;
+                                var handle = fs.SafeFileHandle;
+                                while (totalRead < compLen)
+                                {
+                                    int n = RandomAccess.Read(handle, raw.AsSpan(totalRead, compLen - totalRead), (long)offset + totalRead);
+                                    if (n <= 0)
+                                    {
+                                        break;
+                                    }
+                                    totalRead += n;
+                                }
+
+                                Stream ms = new MemoryStream(raw, 0, totalRead, writable: false, publiclyVisible: true);
+                                return isCompressed
+                                    ? new DeflateStream(ms, CompressionMode.Decompress, leaveOpen: false)
+                                    : ms;
+                            }
+                            catch
+                            {
+                                // Fall back to upstream path on any handle/disposal edge case.
+                            }
+                        }
+                        return orig(self, entry!, newFileStream);
+                    }), "TmodFile.GetStream (zero-FD pread)");
+                }
+            }
+
+            Assembly? relogicAsm = null;
+            try
+            {
+                relogicAsm = AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName("ReLogic"));
+            }
+            catch
+            {
+                // Ignore if ReLogic is not yet indexed.
+            }
+
+            if (relogicAsm != null)
+            {
+                foreach (string srcTypeName in new[]
+                {
+                    "ReLogic.Content.Sources.XnaDirectContentSource",
+                    "ReLogic.Content.Sources.FileSystemContentSource",
+                })
+                {
+                    Type? srcType = relogicAsm.GetType(srcTypeName, throwOnError: false);
+                    MethodInfo? openStream = srcType?.GetMethod(
+                        "OpenStream",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null,
+                        new[] { typeof(string) },
+                        null
+                    );
+                    if (openStream != null)
+                    {
+                        AddHook(openStream, new Func<Func<object, string, Stream>, object, string, Stream>((orig, self, assetName) =>
+                        {
+                            s_fileOpenGate.Wait();
+                            try
+                            {
+                                using Stream fs = orig(self, assetName);
+                                if (fs is MemoryStream)
+                                {
+                                    // Unlikely, but avoid unnecessary copy.
+                                    var copy = new MemoryStream();
+                                    fs.CopyTo(copy);
+                                    copy.Position = 0;
+                                    return copy;
+                                }
+                                int cap = fs.CanSeek && fs.Length > 0 && fs.Length < 64 * 1024 * 1024 ? (int)fs.Length : 4096;
+                                var ms = new MemoryStream(cap);
+                                fs.CopyTo(ms);
+                                ms.Position = 0;
+                                return ms;
+                            }
+                            finally
+                            {
+                                s_fileOpenGate.Release();
+                            }
+                        }), $"{srcType!.Name}.OpenStream (zero-held-FD)");
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[TmlHost] Warning: Failed to install zero-FD asset streaming hooks: {ex.Message}");
+        }
     }
 
     private static void InstallFnaResolutionHooks()
@@ -892,14 +1129,22 @@ public static class TmlIosHost
             {
                 int cw = Math.Clamp(w, 800, s_nativeScreenW);
                 int ch = Math.Clamp(h, 600, s_nativeScreenH);
-                if (cw != lastW || ch != lastH || fullscreen != lastFs)
+                // If an iPad-synced config requests an out-of-bounds height (e.g. 1600x1147), snap to crisp 1920x1080.
+                if (h > s_nativeScreenH || w > s_nativeScreenW)
                 {
-                    lastW = cw; lastH = ch; lastFs = fullscreen;
-                    Log($"[TmlHost] SetDisplayMode({cw}x{ch}, fs={fullscreen})");
+                    cw = s_nativeScreenW;
+                    ch = s_nativeScreenH;
+                }
+                // PS5 VideoOut has no desktop window manager; always stay fullscreen to avoid swapchain crashes.
+                const bool ps5Fullscreen = true;
+                if (cw != lastW || ch != lastH || ps5Fullscreen != lastFs)
+                {
+                    lastW = cw; lastH = ch; lastFs = ps5Fullscreen;
+                    Log($"[TmlHost] SetDisplayMode({cw}x{ch}, fs={ps5Fullscreen} [req={w}x{h}, fs={fullscreen}])");
                 }
                 try
                 {
-                    orig(cw, ch, fullscreen);
+                    orig(cw, ch, ps5Fullscreen);
                 }
                 catch (Exception ex)
                 {
@@ -945,7 +1190,7 @@ public static class TmlIosHost
             FieldInfo? phField = s_mainType.GetField("PendingResolutionHeight", sFlags);
             int curW = pwField != null ? Convert.ToInt32(pwField.GetValue(null)) : 0;
             int curH = phField != null ? Convert.ToInt32(phField.GetValue(null)) : 0;
-            if (curW <= 800 && curH <= 720)
+            if ((curW <= 800 && curH <= 720) || curH > s_nativeScreenH || curW > s_nativeScreenW)
             {
                 pwField?.SetValue(null, s_nativeScreenW);
                 phField?.SetValue(null, s_nativeScreenH);

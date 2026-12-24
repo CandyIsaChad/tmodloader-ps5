@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -350,6 +351,30 @@ int main(int argc, char **argv) {
     logf("=== tModLoader PS5 Native Host Boot ===");
     logf("DMEM=%d MiB", tml_get_available_memory_mb());
 
+    /* Raise open-file-descriptor soft limit as high as PS5 allows for large modpacks */
+    struct rlimit nofile_before = {0, 0};
+    if (getrlimit(RLIMIT_NOFILE, &nofile_before) == 0) {
+        const rlim_t targets[] = { 4096, 2048, 1024, nofile_before.rlim_max };
+        for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+            rlim_t want = targets[i];
+            if (want == RLIM_INFINITY || want <= nofile_before.rlim_cur) continue;
+            struct rlimit req = {
+                .rlim_cur = want,
+                .rlim_max = (nofile_before.rlim_max != RLIM_INFINITY && want > nofile_before.rlim_max)
+                                ? want
+                                : nofile_before.rlim_max
+            };
+            if (setrlimit(RLIMIT_NOFILE, &req) == 0) break;
+        }
+        struct rlimit nofile_after = {0, 0};
+        (void)getrlimit(RLIMIT_NOFILE, &nofile_after);
+        logf("NOFILE: cur=%lu->%lu max=%lu->%lu",
+             (unsigned long)nofile_before.rlim_cur, (unsigned long)nofile_after.rlim_cur,
+             (unsigned long)nofile_before.rlim_max, (unsigned long)nofile_after.rlim_max);
+    } else {
+        logf("NOFILE: getrlimit failed errno=%d", errno);
+    }
+
     /* Load libSceNet.sprx dynamically so it is not a hard DT_NEEDED dependency */
     void *net_mod = dlopen("libSceNet.sprx", RTLD_NOW | RTLD_LOCAL);
     if (net_mod) {
@@ -375,6 +400,12 @@ int main(int argc, char **argv) {
     setenv("SSL_CERT_FILE", "/app0/certs/ca-bundle.crt", 1);
     setenv("DOTNET_EnableWriteXorExecute", "0", 1);
     setenv("DOTNET_EnableDiagnostics", "0", 1);
+    /* Compile directly at full Tier-1 RyuJIT once: prevents Tiered Compilation from
+     * promoting methods after 30 calls and silently overwriting MonoMod detours/ILHooks. */
+    setenv("DOTNET_TieredCompilation", "0", 1);
+    setenv("DOTNET_TC_QuickJit", "0", 1);
+    setenv("DOTNET_TC_QuickJitForLoops", "0", 1);
+    setenv("DOTNET_ReadyToRun", "0", 1);
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1);
     setenv("DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY", "0", 1);
     setenv("DOTNET_UseGCWriteBarrierCopy", "0", 1);
@@ -387,6 +418,7 @@ int main(int argc, char **argv) {
     setenv("SDL_AUDIO_DRIVER", "ps5", 1);
     setenv("FNA3D_FORCE_DRIVER", "SDL", 1);
     setenv("SDL_GPU_DRIVER", "vulkan", 1);
+    setenv("RADV_DEBUG", "nodcc", 1); /* Avoid RDNA2 DCC metadata bloat across 25,000+ 2D mod sprites */
     setenv("MESA_SHADER_CACHE_DIR", "/app0/radv-shader-cache", 1);
 
     int tpa_count = 0;

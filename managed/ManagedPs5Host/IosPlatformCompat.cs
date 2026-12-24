@@ -32,6 +32,8 @@ public static class IosPlatformCompat
 
     private static readonly Dictionary<string, PropertyInfo?> s_processInfoProps = BuildProcessInfoPropertyMap();
     private static readonly ConcurrentDictionary<(Type TargetType, MethodInfo BaseMethod), MethodInfo> s_virtualOverrideCache = new();
+    private static readonly FieldInfo? s_delegateHelperObjectField =
+        typeof(Delegate).GetField("_helperObject", BindingFlags.Instance | BindingFlags.NonPublic);
     private static bool s_applied;
 
     public static void EnsureApplied(Action<string> log)
@@ -52,6 +54,14 @@ public static class IosPlatformCompat
                 typeof(Delegate).GetMethod("GetMethodImpl", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null),
                 HookGetMethodImpl,
                 "Delegate.GetMethodImpl",
+                log);
+            // Also hook GetMethodImplUncached: RyuJIT 12 inlines the 57-byte Delegate.GetMethodImpl()
+            // into hot/generic callers (like tML's LoaderUtils.MethodOverrideQuery<T>.HasOverride),
+            // calling GetMethodImplUncached() directly and bypassing the GetMethodImpl() detour.
+            InstallHook(
+                typeof(Delegate).GetMethod("GetMethodImplUncached", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null),
+                HookGetMethodImplUncached,
+                "Delegate.GetMethodImplUncached",
                 log);
 
             s_applied = true;
@@ -308,6 +318,27 @@ public static class IosPlatformCompat
     private static MethodInfo HookGetMethodImpl(Func<Delegate, MethodInfo> orig, Delegate self)
     {
         MethodInfo result = orig(self);
+        MethodInfo resolved = FixVirtualDelegateMethod(self, result);
+        if (!ReferenceEquals(resolved, result) && s_delegateHelperObjectField != null)
+        {
+            s_delegateHelperObjectField.SetValue(self, resolved);
+        }
+        return resolved;
+    }
+
+    private static MethodInfo HookGetMethodImplUncached(Func<Delegate, MethodInfo> orig, Delegate self)
+    {
+        MethodInfo result = orig(self);
+        MethodInfo resolved = FixVirtualDelegateMethod(self, result);
+        if (!ReferenceEquals(resolved, result) && s_delegateHelperObjectField != null)
+        {
+            s_delegateHelperObjectField.SetValue(self, resolved);
+        }
+        return resolved;
+    }
+
+    private static MethodInfo FixVirtualDelegateMethod(Delegate self, MethodInfo result)
+    {
         if (result == null || !result.IsVirtual || result.IsStatic || result.DeclaringType == null)
         {
             return result!;
@@ -404,14 +435,19 @@ public static class IosPlatformCompat
         });
     }
 
+    private delegate string RefOverloadDelegate(ref int a, ref int b);
+
     private class VirtualBaseProbe
     {
         public virtual void Ping() { }
+        public virtual string Value(ref int a) => "";
+        public virtual string Value(ref int a, ref int b) => "";
     }
 
     private class VirtualDerivedProbe : VirtualBaseProbe
     {
         public override void Ping() { }
+        public override string Value(ref int a, ref int b) => "ok";
     }
 
     private sealed class VirtualNonOverrideProbe : VirtualBaseProbe
@@ -422,12 +458,22 @@ public static class IosPlatformCompat
     {
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
+    private static bool CheckInlinedDelegateMethod(Delegate d, MethodInfo baseMethod)
+    {
+        return d.Method != baseMethod;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void VerifyDelegateVirtualOverrideFix(Action<string> log)
     {
         try
         {
             MethodInfo ping = typeof(VirtualBaseProbe).GetMethod(nameof(VirtualBaseProbe.Ping))!;
+            MethodInfo val2 = typeof(VirtualBaseProbe).GetMethod(
+                nameof(VirtualBaseProbe.Value),
+                new[] { typeof(int).MakeByRefType(), typeof(int).MakeByRefType() })!;
+
             Delegate dOverride = ping.CreateDelegate(typeof(Action), new VirtualDerivedProbe());
             Delegate dNonOverride = ping.CreateDelegate(typeof(Action), new VirtualNonOverrideProbe());
             Delegate dGrandChild = ping.CreateDelegate(typeof(Action), new VirtualGrandChildProbe());
@@ -435,6 +481,16 @@ public static class IosPlatformCompat
             MethodInfo resolvedOverride = dOverride.Method;
             MethodInfo resolvedNonOverride = dNonOverride.Method;
             MethodInfo resolvedGrandChild = dGrandChild.Method;
+            bool inlinedOk = true;
+            for (int i = 0; i < 64; i++)
+            {
+                Delegate dLoop = val2.CreateDelegate(typeof(RefOverloadDelegate), new VirtualDerivedProbe());
+                if (!CheckInlinedDelegateMethod(dLoop, val2))
+                {
+                    inlinedOk = false;
+                    break;
+                }
+            }
 
             bool overrideOk = resolvedOverride != ping &&
                 resolvedOverride.DeclaringType == typeof(VirtualDerivedProbe) &&
@@ -443,9 +499,9 @@ public static class IosPlatformCompat
             bool inheritedOk = resolvedGrandChild != ping &&
                 resolvedGrandChild.DeclaringType == typeof(VirtualDerivedProbe) &&
                 resolvedGrandChild.ReflectedType == typeof(VirtualDerivedProbe);
-            bool pass = overrideOk && nonOverrideOk && inheritedOk;
+            bool pass = overrideOk && nonOverrideOk && inheritedOk && inlinedOk;
 
-            log($"[Compat] Delegate.Method virtual override fix: {(pass ? "PASS" : "FAIL")} (override={overrideOk}, nonOverrideSame={nonOverrideOk}, inherited={inheritedOk})");
+            log($"[Compat] Delegate.Method virtual override fix: {(pass ? "PASS" : "FAIL")} (override={overrideOk}, nonOverrideSame={nonOverrideOk}, inherited={inheritedOk}, inlinedRef={inlinedOk})");
         }
         catch (Exception ex)
         {
