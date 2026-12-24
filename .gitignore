@@ -1,0 +1,26 @@
+# Build & scratch outputs
+dist/
+build/
+.deps/
+*.tar.gz
+*.tar.zst
+*.elf
+*.bin
+*.o
+*.a
+*.so
+*.prx
+
+# Never commit copyrighted Terraria/tModLoader assets, saves, credentials, or console IPs
+.env
+Content/
+Terraria/
+tModLoader/
+*.tmod
+*.plr
+*.wld
+*.xnb
+*steam*token*
+*refresh*token*
+probe_result*.txt
+Klog_Logs/

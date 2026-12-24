@@ -1,0 +1,69 @@
+name: Build PS5 RADV Release Archive
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-radv-ps5:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-18 lld-18 llvm-18-dev libclang-18-dev libclang-cpp18-dev \
+            libclc-18-dev libllvmspirvlib-18-dev spirv-tools glslang-tools \
+            meson ninja-build cmake pkg-config make rsync curl wget unzip zstd \
+            python3-mako python3-yaml python3-packaging flex bison
+          for tool in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-objcopy lld ld.lld; do
+            if [ -x "/usr/bin/${tool}-18" ]; then
+              sudo ln -sfn "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+            fi
+          done
+          clang --version | head -n 1
+
+      - name: Clone PS5_Vulkan, PS5_PayloadSDK, and PS5_Mesa
+        run: |
+          mkdir -p "$HOME/ps5-dev"
+          cd "$HOME/ps5-dev"
+          git clone https://github.com/mihawk-99/PS5_Vulkan.git
+          git clone https://github.com/mihawk-99/PS5_PayloadSDK.git
+          git clone --depth 50 https://github.com/mihawk-99/PS5_Mesa.git
+          MESA_PIN=$(sed -n 's/^mesa_revision=//p' PS5_Vulkan/tools/build-radv.sh)
+          if ! git -C PS5_Mesa cat-file -e "${MESA_PIN}^{commit}" 2>/dev/null; then
+            git -C PS5_Mesa fetch --depth 1 origin "$MESA_PIN"
+          fi
+
+      - name: Bootstrap PS5_Vulkan SDK and build RADV release archive
+        run: |
+          cd "$HOME/ps5-dev/PS5_Vulkan"
+          mkdir -p .deps/native/zlib
+          curl -fsSL -o .deps/native/zlib/zlib-1.3.2.tar.gz \
+            https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+          bash tools/setup-native-dependencies.sh
+          bash tools/build-radv.sh release
+          ls -lh .deps/native/radv-release/lib/libvulkan_radeon.ps5.a
+          cat .deps/native/radv-release/PROVENANCE.txt
+
+      - name: Package radv-ps5-release.tar.zst
+        run: |
+          cd "$HOME/ps5-dev/PS5_Vulkan/.deps/native"
+          tar --zstd -cf "$GITHUB_WORKSPACE/radv-ps5-release.tar.zst" radv-release
+          ls -lh "$GITHUB_WORKSPACE/radv-ps5-release.tar.zst"
+
+      - name: Publish to GitHub Release (radv-ps5)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view radv-ps5 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create radv-ps5 \
+              --repo "${{ github.repository }}" \
+              --title "PS5 RADV Vulkan 1.4 Static Archive" \
+              --notes "Release build of Mesa RADV (-Dradv-winsys=ps5) from mihawk-99/PS5_Mesa via PS5_Vulkan."
+          fi
+          gh release upload radv-ps5 "$GITHUB_WORKSPACE/radv-ps5-release.tar.zst" --clobber --repo "${{ github.repository }}"
