@@ -34,7 +34,8 @@ jobs:
           git clone https://github.com/mihawk-99/PS5_Vulkan.git
           git clone https://github.com/mihawk-99/PS5_PayloadSDK.git
           git clone --depth 50 https://github.com/mihawk-99/PS5_Mesa.git
-          MESA_PIN=$(sed -n 's/^mesa_revision=//p' PS5_Vulkan/tools/build-radv.sh)
+          MESA_PIN=$(sed -n 's/^mesa_revision=.*:-\([0-9a-f]\{40\}\).*/\1/p' PS5_Vulkan/tools/build-radv.sh)
+          echo "Resolved MESA_PIN=$MESA_PIN"
           if ! git -C PS5_Mesa cat-file -e "${MESA_PIN}^{commit}" 2>/dev/null; then
             git -C PS5_Mesa fetch --depth 1 origin "$MESA_PIN"
           fi
