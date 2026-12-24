@@ -584,8 +584,8 @@ def patch_mapping(root: pathlib.Path) -> None:
     replace_exact(
         p,
         '#include "minipal.h"\n',
-        '#include "minipal.h"\n#if defined(__PROSPERO__)\n#include "ps5_vmem.h"\n#endif\n',
-        "Include ps5_vmem.h in mapping.cpp",
+        '#include "minipal.h"\n#if defined(__PROSPERO__)\n#include <stdint.h>\n#include <unistd.h>\n#include "ps5_vmem.h"\n#endif\n',
+        "Include ps5_vmem.h and unistd.h in mapping.cpp",
     )
     replace_exact(
         p,
@@ -916,6 +916,7 @@ def patch_gcenv(root: pathlib.Path) -> None:
 def patch_module(root: pathlib.Path) -> None:
     p = root / "src/coreclr/pal/src/loader/module.cpp"
     hooks = """#if defined(__PROSPERO__)
+#include <stdint.h>
 extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_module(const char* name) { (void)name; return nullptr; }
 extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_symbol(void* mod, const char* sym) { (void)mod; (void)sym; return nullptr; }
 static inline bool ps5_is_static_mod(void* h) { return (((uintptr_t)h) & 0xFFFFFFFF00000000ULL) == 0x5053350000000000ULL; }
