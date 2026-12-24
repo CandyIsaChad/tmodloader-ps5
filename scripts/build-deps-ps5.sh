@@ -89,6 +89,11 @@ patch("src/joystick/SDL_joystick.c",
 patch("CMakeLists.txt",
       '"${SDL3_SOURCE_DIR}/src/video/dummy/*.c"',
       '"${SDL3_SOURCE_DIR}/src/video/dummy/*.c"\n      "${SDL3_SOURCE_DIR}/src/video/ps5/SDL_ps5video.c"\n      "${SDL3_SOURCE_DIR}/src/audio/ps5/SDL_ps5audio.c"\n      "${SDL3_SOURCE_DIR}/src/joystick/ps5/SDL_ps5joystick.c"')
+# Disable FreeBSD usbhid/libusbhid joystick backend on PS5 (we use SDL_JOYSTICK_PS5)
+cm_path = root / "CMakeLists.txt"
+cm_txt = cm_path.read_text()
+cm_txt = cm_txt.replace("set(SDL_JOYSTICK_USBHID 1)", "set(SDL_JOYSTICK_USBHID 0)")
+cm_path.write_text(cm_txt)
 PYEOF
 
 cmake -S "$SRC_DIR/SDL" -B "$BUILD_DIR/SDL" -G Ninja \
@@ -96,6 +101,7 @@ cmake -S "$SRC_DIR/SDL" -B "$BUILD_DIR/SDL" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR" \
     -DCMAKE_C_FLAGS="$PS5_COMMON_FLAGS -DSDL_VIDEO_DRIVER_PS5=1 -DSDL_AUDIO_DRIVER_PS5=1 -DSDL_JOYSTICK_PS5=1 -DSDL_DYNAMIC_API=0" \
+    -DSDL_UNIX_CONSOLE_BUILD=ON \
     -DSDL_SHARED=OFF \
     -DSDL_STATIC=ON \
     -DSDL_VULKAN=ON \
