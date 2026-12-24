@@ -1036,18 +1036,14 @@ def patch_toolchain(root: pathlib.Path) -> None:
       set(PS5_COMMON_FLAGS "-fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -fvisibility-nodllstorageclass=default -isystem ${CROSS_ROOTFS}/usr/include/c++/v1 -isystem ${CROSS_ROOTFS}/usr/include -isystem ${CROSS_ROOTFS}/usr/local/include")
       set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${PS5_COMMON_FLAGS}")
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PS5_COMMON_FLAGS} -fexceptions -fcxx-exceptions -frtti")
-      get_property(_ps5_in_try_compile GLOBAL PROPERTY IN_TRY_COMPILE)
-      if(_ps5_in_try_compile)
-        set(PS5_TRY_DEFSYMS "-Wl,--defsym=gmtime_r=ps5_gmtime_r -Wl,--defsym=localtime_r=ps5_localtime_r -Wl,--defsym=arc4random_buf=ps5_arc4random_buf -Wl,--defsym=dladdr=ps5_dladdr -Wl,--defsym=utimensat=ps5_utimensat -Wl,--defsym=futimens=ps5_futimens -Wl,--defsym=clock_nanosleep=ps5_clock_nanosleep -Wl,--defsym=getaddrinfo=ps5_getaddrinfo -Wl,--defsym=freeaddrinfo=ps5_freeaddrinfo -Wl,--defsym=statvfs=ps5_statvfs -Wl,--defsym=fstatvfs=ps5_fstatvfs -Wl,--defsym=opendir=ps5_opendir -Wl,--defsym=readdir=ps5_readdir -Wl,--defsym=closedir=ps5_closedir -Wl,--defsym=getpwuid_r=ps5_getpwuid_r -Wl,--defsym=posix_fallocate=ps5_posix_fallocate -Wl,--defsym=access=ps5_access")
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -nostdlib -L${CROSS_ROOTFS}/usr/lib -Wl,--unresolved-symbols=report-all -Wl,-e,main ${PS5_TRY_DEFSYMS}")
-        set(CMAKE_C_STANDARD_LIBRARIES "${CROSS_ROOTFS}/usr/lib/libps5platform.a ${CROSS_ROOTFS}/usr/lib/libkernel.so ${CROSS_ROOTFS}/usr/lib/libc_stub_weak.so")
-        set(CMAKE_CXX_STANDARD_LIBRARIES "${CROSS_ROOTFS}/usr/lib/libps5platform.a ${CROSS_ROOTFS}/usr/lib/libkernel.so ${CROSS_ROOTFS}/usr/lib/libc_stub_weak.so")
-      else()
-        set(PS5_LINK_FLAGS "-nostdlib -L${CROSS_ROOTFS}/usr/lib -Wl,--unresolved-symbols=ignore-all")
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
-        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
-        set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
-      endif()
+      # Strict executable link flags so CMake try_compile probes check real PS5 + libps5platform symbols!
+      set(PS5_TRY_DEFSYMS "-Wl,--defsym=gmtime_r=ps5_gmtime_r -Wl,--defsym=localtime_r=ps5_localtime_r -Wl,--defsym=arc4random_buf=ps5_arc4random_buf -Wl,--defsym=dladdr=ps5_dladdr -Wl,--defsym=utimensat=ps5_utimensat -Wl,--defsym=futimens=ps5_futimens -Wl,--defsym=clock_nanosleep=ps5_clock_nanosleep -Wl,--defsym=getaddrinfo=ps5_getaddrinfo -Wl,--defsym=freeaddrinfo=ps5_freeaddrinfo -Wl,--defsym=statvfs=ps5_statvfs -Wl,--defsym=fstatvfs=ps5_fstatvfs -Wl,--defsym=opendir=ps5_opendir -Wl,--defsym=readdir=ps5_readdir -Wl,--defsym=closedir=ps5_closedir -Wl,--defsym=getpwuid_r=ps5_getpwuid_r -Wl,--defsym=posix_fallocate=ps5_posix_fallocate -Wl,--defsym=access=ps5_access")
+      set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -nostdlib -L${CROSS_ROOTFS}/usr/lib -Wl,-e,main ${PS5_TRY_DEFSYMS}")
+      set(CMAKE_C_STANDARD_LIBRARIES "${CROSS_ROOTFS}/usr/lib/libps5platform.a ${CROSS_ROOTFS}/usr/lib/libkernel.so ${CROSS_ROOTFS}/usr/lib/libc_stub_weak.so")
+      set(CMAKE_CXX_STANDARD_LIBRARIES "${CROSS_ROOTFS}/usr/lib/libps5platform.a ${CROSS_ROOTFS}/usr/lib/libkernel.so ${CROSS_ROOTFS}/usr/lib/libc_stub_weak.so")
+      set(PS5_SHLIB_FLAGS "-nostdlib -L${CROSS_ROOTFS}/usr/lib -Wl,--unresolved-symbols=ignore-all")
+      set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${PS5_SHLIB_FLAGS}")
+      set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${PS5_SHLIB_FLAGS}")
     else()
       set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=lld")
       set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=lld")
@@ -1155,9 +1151,24 @@ endif()
         "Include ProcessEnvironment.h unconditionally when FEATURE_PERFTRACING=0",
     )
 
-    # Skip test-watchdog on PS5
+    # Use pal_crossprocessmutex_unsupported.c on PS5 (no cross-process robust mutexes in libkernel)
     replace_exact(
-        root / "src/coreclr/CMakeLists.txt",
+        root / "src/native/libs/System.Native/CMakeLists.txt",
+        "if (CLR_CMAKE_TARGET_APPLE OR CLR_CMAKE_TARGET_ANDROID OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_OPENBSD OR CLR_CMAKE_TARGET_HAIKU OR CLR_CMAKE_TARGET_OPENHARMONY)",
+        'if (CLR_CMAKE_TARGET_APPLE OR CLR_CMAKE_TARGET_ANDROID OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_OPENBSD OR CLR_CMAKE_TARGET_HAIKU OR CLR_CMAKE_TARGET_OPENHARMONY OR TOOLCHAIN STREQUAL "x86_64-sie-ps5")',
+        "Disable cross-process robust mutexes on PS5",
+    )
+
+    # Skip unneeded desktop executables, NativeAOT, and DAC/DBI targets on PS5
+    cm_core = root / "src/coreclr/CMakeLists.txt"
+    replace_exact(
+        cm_core,
+        "if(NOT CLR_CROSS_COMPONENTS_BUILD AND NOT CLR_CMAKE_TARGET_APPLE_MOBILE AND NOT CLR_CMAKE_TARGET_ARCH_WASMARCH)",
+        'if(NOT CLR_CROSS_COMPONENTS_BUILD AND NOT CLR_CMAKE_TARGET_APPLE_MOBILE AND NOT CLR_CMAKE_TARGET_ARCH_WASMARCH AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")',
+        "Skip singlefilehost on PS5",
+    )
+    replace_exact(
+        cm_core,
         """if(NOT CLR_CMAKE_HOST_MACCATALYST AND NOT CLR_CMAKE_HOST_IOS AND NOT CLR_CMAKE_HOST_TVOS AND NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI)
   add_subdirectory("${CLR_SRC_NATIVE_DIR}/watchdog" test-watchdog)
 endif()""",
@@ -1165,6 +1176,82 @@ endif()""",
   add_subdirectory("${CLR_SRC_NATIVE_DIR}/watchdog" test-watchdog)
 endif()""",
         "Skip test-watchdog on PS5",
+    )
+    replace_exact(
+        cm_core,
+        """if ((NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI) OR CLR_CROSS_COMPONENTS_BUILD)
+  add_subdirectory(tools/aot/jitinterface)
+endif ()
+
+if(NOT CLR_CROSS_COMPONENTS_BUILD)
+  add_subdirectory(nativeaot)
+endif(NOT CLR_CROSS_COMPONENTS_BUILD)""",
+        """if (NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+  if ((NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI) OR CLR_CROSS_COMPONENTS_BUILD)
+    add_subdirectory(tools/aot/jitinterface)
+  endif ()
+
+  if(NOT CLR_CROSS_COMPONENTS_BUILD)
+    add_subdirectory(nativeaot)
+  endif(NOT CLR_CROSS_COMPONENTS_BUILD)
+endif()""",
+        "Skip NativeAOT targets on PS5",
+    )
+    replace_exact(
+        cm_core,
+        """if (CLR_CMAKE_BUILD_TOOLS)
+  add_subdirectory(ilasm)
+  add_subdirectory(ildasm)
+endif(CLR_CMAKE_BUILD_TOOLS)""",
+        """if (CLR_CMAKE_BUILD_TOOLS AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+  add_subdirectory(ilasm)
+  add_subdirectory(ildasm)
+endif()""",
+        "Skip ilasm/ildasm on PS5",
+    )
+    replace_exact(
+        cm_core,
+        """if(NOT CLR_CMAKE_HOST_MACCATALYST AND NOT CLR_CMAKE_HOST_IOS AND NOT CLR_CMAKE_HOST_TVOS)
+  add_subdirectory(tools)
+  add_subdirectory(hosts)
+endif(NOT CLR_CMAKE_HOST_MACCATALYST AND NOT CLR_CMAKE_HOST_IOS AND NOT CLR_CMAKE_HOST_TVOS)""",
+        """if(NOT CLR_CMAKE_HOST_MACCATALYST AND NOT CLR_CMAKE_HOST_IOS AND NOT CLR_CMAKE_HOST_TVOS AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+  add_subdirectory(tools)
+  add_subdirectory(hosts)
+endif()""",
+        "Skip tools/hosts (corerun/superpmi/crossgen) on PS5",
+    )
+    replace_exact(
+        root / "src/coreclr/dlls/CMakeLists.txt",
+        """    if (NOT CLR_CMAKE_TARGET_ARCH_WASMARCH)
+        add_subdirectory(mscordbi_universal)
+
+        # Only build the legacy DAC and DBI when not using the cDAC memory enumerator.
+        if (NOT CLR_DUMP_ENUMERATOR_PATH)
+            add_subdirectory(mscordbi)
+            add_subdirectory(mscordac)
+        endif()
+    endif()
+    add_subdirectory(mscoree)
+endif()
+if (NOT CLR_CMAKE_TARGET_ARCH_WASMARCH)
+    add_subdirectory(mscorpe)
+endif()""",
+        """    if (NOT CLR_CMAKE_TARGET_ARCH_WASMARCH AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+        add_subdirectory(mscordbi_universal)
+
+        # Only build the legacy DAC and DBI when not using the cDAC memory enumerator.
+        if (NOT CLR_DUMP_ENUMERATOR_PATH)
+            add_subdirectory(mscordbi)
+            add_subdirectory(mscordac)
+        endif()
+    endif()
+    add_subdirectory(mscoree)
+endif()
+if (NOT CLR_CMAKE_TARGET_ARCH_WASMARCH AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+    add_subdirectory(mscorpe)
+endif()""",
+        "Skip DAC/DBI/mscorpe on PS5",
     )
 
 
