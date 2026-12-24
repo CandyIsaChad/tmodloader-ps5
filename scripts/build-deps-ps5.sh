@@ -160,11 +160,12 @@ for line in syms_h.splitlines():
 found.add("GetVersion")
 table_lines = [
     "/* Auto-generated static SDL3 symbol lookup for PS5 (no dlopen) */",
+    "#include <stddef.h>",
     "#include <string.h>",
 ]
 for fn in sorted(found):
     table_lines.append(f"extern void SDL_{fn}(void);")
-table_lines.append("static void *ps5_static_lookup_sdl3(const char *name) {")
+table_lines.append("void *ps5_static_lookup_sdl3(const char *name) {")
 table_lines.append("    static const struct { const char *n; void *p; } tbl[] = {")
 for fn in sorted(found):
     table_lines.append(f'        {{ "SDL_{fn}", (void*)&SDL_{fn} }},')
@@ -174,15 +175,15 @@ table_lines.append("        if (strcmp(tbl[i].n, name) == 0) return tbl[i].p;")
 table_lines.append("    }")
 table_lines.append("    return NULL;")
 table_lines.append("}")
-(root / "src/ps5_sdl3_static_table.h").write_text("\n".join(table_lines) + "\n")
-print(f"Generated ps5_sdl3_static_table.h with {len(found)} SDL3 symbols")
+(root / "src/ps5_sdl3_static_table.c").write_text("\n".join(table_lines) + "\n")
+print(f"Generated ps5_sdl3_static_table.c with {len(found)} SDL3 symbols")
 
 compat_c = root / "src/sdl2_compat.c"
 txt = compat_c.read_text()
-if "ps5_sdl3_static_table.h" not in txt:
+if "ps5_static_lookup_sdl3" not in txt:
     anchor = "#if defined(_WIN32)"
     inject = """#if defined(__PROSPERO__)
-    #include "ps5_sdl3_static_table.h"
+    extern void *ps5_static_lookup_sdl3(const char *name);
     #define DIRSEP "/"
     #define LoadSDL3Library() (true)
     #define LookupSDL3Sym(sym) ps5_static_lookup_sdl3(sym)
@@ -214,13 +215,15 @@ typedef unsigned int GLuint;
     print("Patched sdl2_compat.c for static PS5 SDL3 lookup")
 PYEOF
 
-# Compile sdl2_compat.c + dynapi directly to object files and prefix SDL_* definitions with sdl2_
+# Compile sdl2_compat.c and ps5_sdl3_static_table.c separately so SDL2/SDL3 prototypes never clash
 mkdir -p "$BUILD_DIR/sdl2-compat"
 "$PS5_CC" $PS5_COMMON_FLAGS -DSDL2COMPAT_STATIC=1 -DSDL_DYNAMIC_API=0 \
     -I"$SRC_DIR/sdl2-compat/include" -I"$SRC_DIR/sdl2-compat/src" -I"$INSTALL_DIR/include" \
     -c "$SRC_DIR/sdl2-compat/src/sdl2_compat.c" -o "$BUILD_DIR/sdl2-compat/sdl2_compat.o"
+"$PS5_CC" $PS5_COMMON_FLAGS \
+    -c "$SRC_DIR/sdl2-compat/src/ps5_sdl3_static_table.c" -o "$BUILD_DIR/sdl2-compat/ps5_sdl3_static_table.o"
 
-# Rename defined SDL_* symbols (T/W) in sdl2_compat.o to sdl2_SDL_* while keeping undefined SDL_* references pointing to libSDL3.a!
+# Rename defined SDL_* symbols (T/W) in sdl2_compat.o to sdl2_SDL_* while ps5_sdl3_static_table.o links real SDL_* from libSDL3.a!
 python3 - "$BUILD_DIR/sdl2-compat/sdl2_compat.o" "$BUILD_DIR/sdl2-compat/redef.txt" << 'PYEOF'
 import subprocess, sys
 obj, out = sys.argv[1], sys.argv[2]
@@ -235,7 +238,9 @@ print(f"Prepared {len(lines)} SDL2 symbol renames (SDL_* -> sdl2_SDL_*)")
 PYEOF
 "$PS5_OBJCOPY" --redefine-syms="$BUILD_DIR/sdl2-compat/redef.txt" \
     "$BUILD_DIR/sdl2-compat/sdl2_compat.o" "$BUILD_DIR/sdl2-compat/sdl2_compat_prefixed.o"
-"$PS5_AR" rcs "$INSTALL_DIR/lib/libSDL2_compat_ps5.a" "$BUILD_DIR/sdl2-compat/sdl2_compat_prefixed.o"
+"$PS5_AR" rcs "$INSTALL_DIR/lib/libSDL2_compat_ps5.a" \
+    "$BUILD_DIR/sdl2-compat/sdl2_compat_prefixed.o" \
+    "$BUILD_DIR/sdl2-compat/ps5_sdl3_static_table.o"
 
 echo "==> 3/4 Building FNA3D ($FNA3D_COMMIT) static library (SDL_GPU Vulkan)..."
 if [ ! -d "$SRC_DIR/FNA3D" ]; then
