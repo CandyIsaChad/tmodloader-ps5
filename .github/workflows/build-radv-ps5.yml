@@ -18,8 +18,10 @@ jobs:
           sudo apt-get install -y \
             clang-18 lld-18 llvm-18-dev libclang-18-dev libclang-cpp18-dev \
             libclc-18-dev libllvmspirvlib-18-dev spirv-tools glslang-tools \
-            meson ninja-build cmake pkg-config make rsync curl wget unzip zstd \
-            python3-mako python3-yaml python3-packaging flex bison
+            ninja-build cmake pkg-config make rsync curl wget unzip zstd \
+            python3-pip python3-mako python3-yaml python3-packaging flex bison
+          python3 -m pip install --break-system-packages "meson>=1.5.0"
+          meson --version
           for tool in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-objcopy lld ld.lld; do
             if [ -x "/usr/bin/${tool}-18" ]; then
               sudo ln -sfn "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
