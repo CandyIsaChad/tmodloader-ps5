@@ -1222,6 +1222,38 @@ endif()""",
         "Skip tools/hosts (corerun/superpmi/crossgen) on PS5",
     )
     replace_exact(
+        root / "src/coreclr/debug/CMakeLists.txt",
+        """add_subdirectory(daccess)
+add_subdirectory(ee)
+add_subdirectory(di)
+if(FEATURE_INPROC_CRASHREPORT AND NOT CLR_CROSS_COMPONENTS_BUILD)
+    add_subdirectory(crashreport)
+endif()
+if(CLR_CMAKE_HOST_WIN32)
+    add_subdirectory(createdump)
+endif(CLR_CMAKE_HOST_WIN32)
+if(FEATURE_SINGLE_FILE_DIAGNOSTICS)
+    add_subdirectory(runtimeinfo)
+endif(FEATURE_SINGLE_FILE_DIAGNOSTICS)""",
+        """if(NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+    add_subdirectory(daccess)
+endif()
+add_subdirectory(ee)
+if(NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+    add_subdirectory(di)
+endif()
+if(FEATURE_INPROC_CRASHREPORT AND NOT CLR_CROSS_COMPONENTS_BUILD)
+    add_subdirectory(crashreport)
+endif()
+if(CLR_CMAKE_HOST_WIN32)
+    add_subdirectory(createdump)
+endif(CLR_CMAKE_HOST_WIN32)
+if(FEATURE_SINGLE_FILE_DIAGNOSTICS AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+    add_subdirectory(runtimeinfo)
+endif()""",
+        "Skip debug/daccess, debug/di, and debug/runtimeinfo on PS5",
+    )
+    replace_exact(
         root / "src/coreclr/dlls/CMakeLists.txt",
         """    if (NOT CLR_CMAKE_TARGET_ARCH_WASMARCH)
         add_subdirectory(mscordbi_universal)
