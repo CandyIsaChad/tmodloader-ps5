@@ -184,10 +184,11 @@ if "ps5_static_lookup_sdl3" not in txt:
     anchor = "#if defined(_WIN32)"
     inject = """#if defined(__PROSPERO__)
     extern void *ps5_static_lookup_sdl3(const char *name);
+    static void *Loaded_SDL3 = NULL;
     #define DIRSEP "/"
-    #define LoadSDL3Library() (true)
+    #define LoadSDL3Library() ((Loaded_SDL3 = (void*)1) != NULL)
     #define LookupSDL3Sym(sym) ps5_static_lookup_sdl3(sym)
-    #define CloseSDL3Library() do {} while (0)
+    #define CloseSDL3Library() do { Loaded_SDL3 = NULL; } while (0)
 #elif defined(_WIN32)"""
     assert anchor in txt
     txt = txt.replace(anchor, inject, 1)
@@ -213,6 +214,13 @@ typedef unsigned int GLuint;
         txt = txt.replace(old_gl, new_gl, 1)
     compat_c.write_text(txt)
     print("Patched sdl2_compat.c for static PS5 SDL3 lookup")
+
+dynapi_h = root / "src/dynapi/SDL_dynapi.h"
+dtxt = dynapi_h.read_text()
+if "Nope, you have to edit this file" in dtxt:
+    dtxt = dtxt.replace("#error Nope, you have to edit this file to force this off.", "/* disabled for static PS5 build */")
+    dynapi_h.write_text(dtxt)
+    print("Disabled SDL2 dynapi for static PS5 build")
 PYEOF
 
 # Compile sdl2_compat.c and ps5_sdl3_static_table.c separately so SDL2/SDL3 prototypes never clash

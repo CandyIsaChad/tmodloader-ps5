@@ -28,8 +28,9 @@ public static class Ps5Entry
             if (!File.Exists(tmlDll))
             {
                 log("[Ps5Entry] tModLoader.dll missing; downloading official tModLoader release...");
-                var fetcher = new ManagedProbe.TmlReleaseFetcher(dataDir, log);
-                fetcher.DownloadAndExtractAsync(
+                ManagedProbe.TmlReleaseFetcher.DownloadAndInstallLatestAsync(
+                    dataDir,
+                    log,
                     (frac, msg) => log($"[TmlFetch] {(int)(frac * 100)}% {msg}"),
                     CancellationToken.None
                 ).GetAwaiter().GetResult();
