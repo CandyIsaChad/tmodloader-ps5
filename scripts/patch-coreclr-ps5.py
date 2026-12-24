@@ -1248,6 +1248,18 @@ int32_t SystemNative_GetFileSystemTypeNameForMountPoint(
     )
     print("Wrote PS5 src/native/libs/System.Native/pal_mount.c")
 
+    # Disable -Werror on PS5 cross-build so harmless platform/unused-param warnings don't abort CI
+    replace_exact(
+        root / "eng/native/configurecompiler.cmake",
+        """  if (PRERELEASE)
+    add_compile_options(-Werror)
+  endif(PRERELEASE)""",
+        """  if (PRERELEASE AND NOT TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+    add_compile_options(-Werror)
+  endif()""",
+        "Disable -Werror on PS5 in configurecompiler.cmake",
+    )
+
     # Skip building 6 unused cross-arch JITs (wasm, arm64, arm, win_x86, win_x64, unix_x64) on PS5
     replace_exact(
         root / "src/coreclr/jit/CMakeLists.txt",
