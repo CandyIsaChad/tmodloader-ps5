@@ -86,6 +86,9 @@ patch("src/joystick/SDL_sysjoystick.h",
 patch("src/joystick/SDL_joystick.c",
       "#if defined(SDL_JOYSTICK_DUMMY) || defined(SDL_JOYSTICK_DISABLED)",
       "#ifdef SDL_JOYSTICK_PS5\n    &SDL_PS5_JoystickDriver,\n#endif\n#if defined(SDL_JOYSTICK_DUMMY) || defined(SDL_JOYSTICK_DISABLED)")
+patch("src/gpu/vulkan/SDL_gpu_vulkan.c",
+      "if (!isConformant) {\n        return 0;\n    }",
+      "#ifndef __PROSPERO__\n    if (!isConformant) {\n        return 0;\n    }\n#endif")
 patch("CMakeLists.txt",
       '"${SDL3_SOURCE_DIR}/src/video/dummy/*.c"',
       '"${SDL3_SOURCE_DIR}/src/video/dummy/*.c"\n      "${SDL3_SOURCE_DIR}/src/video/ps5/SDL_ps5video.c"\n      "${SDL3_SOURCE_DIR}/src/audio/ps5/SDL_ps5audio.c"\n      "${SDL3_SOURCE_DIR}/src/joystick/ps5/SDL_ps5joystick.c"')
