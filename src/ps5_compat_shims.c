@@ -114,3 +114,50 @@ uintptr_t __stack_chk_guard = 0x595e9fbd94fda766ULL;
 __attribute__((noreturn)) void __stack_chk_fail(void) {
     __builtin_trap();
 }
+
+/* Optional FreeBSD syscalls absent from PS5 libkernel */
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int mkfifo(const char *path, mode_t mode) {
+    (void)path; (void)mode;
+    errno = ENOTSUP;
+    return -1;
+}
+
+int pipe2(int fds[2], int flags) {
+    if (pipe(fds) != 0) return -1;
+    if (flags & O_NONBLOCK) {
+        fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+        fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
+    }
+    if (flags & O_CLOEXEC) {
+        fcntl(fds[0], F_SETFD, fcntl(fds[0], F_GETFD, 0) | FD_CLOEXEC);
+        fcntl(fds[1], F_SETFD, fcntl(fds[1], F_GETFD, 0) | FD_CLOEXEC);
+    }
+    return 0;
+}
+
+int accept4(int s, struct sockaddr *addr, socklen_t *addrlen, int flags) {
+    int fd = accept(s, addr, addrlen);
+    if (fd < 0) return -1;
+    if (flags & SOCK_NONBLOCK) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    }
+    if (flags & SOCK_CLOEXEC) {
+        fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) | FD_CLOEXEC);
+    }
+    return fd;
+}
+
+int dl_iterate_phdr(int (*callback)(void *, size_t, void *), void *data) {
+    (void)callback; (void)data;
+    return 0;
+}
+
+void pthread_get_name_np(pthread_t tid, char *name, size_t len) {
+    (void)tid;
+    if (name && len > 0) name[0] = '\0';
+}

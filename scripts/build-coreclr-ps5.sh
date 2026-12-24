@@ -14,7 +14,11 @@ RUNTIME_COMMIT="6d574553e558082e62acb45eec182efb57f44762"
 OPENSSL_VER="3.4.1"
 ZLIB_VER="1.3.2"
 
-rm -rf "$OUT_DIR" "$ARCHIVE_PATH"
+DEPS_ONLY=0
+if [ "${1:-}" = "--deps-only" ]; then
+    DEPS_ONLY=1
+fi
+
 mkdir -p "$WORK_DIR" "$ROOTFS/bin" "$ROOTFS/usr/include" "$ROOTFS/usr/lib" "$ROOTFS/usr/local/include" "$ROOTFS/usr/local/lib"
 mkdir -p "$OUT_DIR/native" "$OUT_DIR/include" "$OUT_DIR/managed"
 
@@ -71,6 +75,21 @@ if [ ! -f "$ROOTFS/usr/local/lib/libssl.a" ]; then
 fi
 cp "$ROOTFS/usr/local/lib/libz.a" "$ROOTFS/usr/local/lib/libssl.a" "$ROOTFS/usr/local/lib/libcrypto.a" "$OUT_DIR/native/"
 
+if [ "$DEPS_ONLY" = "1" ]; then
+    echo "==> --deps-only complete (zlib + OpenSSL ready for caching)."
+    exit 0
+fi
+
+# Inject -k 0 into ninja so any compile errors across all translation units are reported in a single pass
+mkdir -p "$WORK_DIR/bin"
+REAL_NINJA="$(command -v ninja)"
+cat > "$WORK_DIR/bin/ninja" <<EOF
+#!/bin/sh
+exec "$REAL_NINJA" -k 0 "\$@"
+EOF
+chmod +x "$WORK_DIR/bin/ninja"
+export PATH="$WORK_DIR/bin:$PATH"
+
 echo "==> 4/5 Fetching and patching dotnet/runtime @ $RUNTIME_COMMIT..."
 if [ ! -d "$RUNTIME_DIR/.git" ]; then
     mkdir -p "$RUNTIME_DIR"
@@ -89,7 +108,7 @@ export TARGET_BUILD_ARCH="x64"
 
 (
     cd "$RUNTIME_DIR"
-    ./build.sh clr.native+clr.corelib+libs \
+    ./build.sh clr.native+clr.corelib+libs.native+libs.sfx \
         -os freebsd -arch x64 -cross -c Release \
         --dynamiccodecompiled true \
         -cmakeargs "-DFEATURE_STATICALLY_LINKED=1" \
@@ -112,7 +131,7 @@ find "$CORECLR_OBJ" "$CORECLR_BIN" -name "*.a" -type f -exec cp -n {} "$OUT_DIR/
 
 # Collect native BCL static libs
 find "$RUNTIME_DIR/artifacts/bin/native" "$RUNTIME_DIR/artifacts/obj/native" \
-    \( -name "libSystem.*.a" -o -name "libbrotli*.a" \) ! -name "*.Aot.a" -type f \
+    \( -name "libSystem.*.a" -o -name "libbrotli*.a" -o -name "libzstd*.a" \) ! -name "*.Aot.a" -type f \
     -exec cp -n {} "$OUT_DIR/native/" \; 2>/dev/null || true
 
 # Collect managed CoreLib + BCL DLLs

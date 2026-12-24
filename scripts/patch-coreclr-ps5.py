@@ -49,6 +49,7 @@ bool  ps5_vmem_decommit(void* addr, size_t size);
 bool  ps5_vmem_release(void* addr, size_t size);
 void* ps5_vmem_alloc(void* preferred_addr, size_t size, int posix_prot, uintptr_t near_anchor);
 size_t ps5_vmem_total_physical_memory(void);
+size_t ps5_vmem_available_physical_memory(void);
 
 #ifdef __cplusplus
 }
@@ -110,6 +111,7 @@ struct Reservation {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static Reservation* g_head = nullptr;
 static uintptr_t g_gc_cursor = kDefaultBase;
+static size_t g_committed_bytes = 0;
 
 static Reservation* find_res_locked(uintptr_t addr) {
     for (Reservation* r = g_head; r != nullptr; r = r->next) {
@@ -171,6 +173,17 @@ extern "C" {
 size_t ps5_vmem_total_physical_memory(void) {
     size_t dmem = (size_t)sceKernelGetDirectMemorySize();
     return dmem ? dmem : (11ULL * 1024 * 1024 * 1024);
+}
+
+size_t ps5_vmem_available_physical_memory(void) {
+    size_t total = ps5_vmem_total_physical_memory();
+    pthread_mutex_lock(&g_lock);
+    size_t used = g_committed_bytes;
+    pthread_mutex_unlock(&g_lock);
+    /* Keep 512 MiB headroom for RADV/OS allocations */
+    constexpr size_t kHeadroom = 512ULL * 1024 * 1024;
+    if (used + kHeadroom >= total) return 64ULL * 1024 * 1024;
+    return total - used - kHeadroom;
 }
 
 void* ps5_vmem_reserve(void* preferred_addr, size_t size, size_t alignment, uintptr_t near_anchor) {
@@ -335,6 +348,7 @@ bool ps5_vmem_commit(void* addr, size_t size, int posix_prot) {
         for (size_t k = i; k < j; k++) {
             r->chunks[k].phys = phys + (int64_t)((k - i) * kChunkSize);
         }
+        g_committed_bytes += run_bytes;
         i = j;
     }
 
@@ -410,6 +424,7 @@ bool ps5_vmem_decommit(void* addr, size_t size) {
                 void* re_va = chunk_va;
                 sceKernelReserveVirtualRange(&re_va, kChunkSize, 0, kChunkSize);
                 r->chunks[i].phys = -1;
+                if (g_committed_bytes >= kChunkSize) g_committed_bytes -= kChunkSize;
             }
         }
     }
@@ -459,6 +474,11 @@ bool ps5_vmem_release(void* addr, size_t size) {
 
     if (uaddr == r->base && rsize >= r->size) {
         *prev = r->next;
+        size_t freed = 0;
+        for (size_t i = 0; i < r->num_chunks; i++) {
+            if (r->chunks[i].phys >= 0) freed += kChunkSize;
+        }
+        g_committed_bytes = (g_committed_bytes >= freed) ? (g_committed_bytes - freed) : 0;
         pthread_mutex_unlock(&g_lock);
         for (size_t i = 0; i < r->num_chunks; i++) {
             if (r->chunks[i].phys >= 0) {
@@ -484,6 +504,7 @@ bool ps5_vmem_release(void* addr, size_t size) {
                 sceKernelMunmap((void*)(r->base + i * kChunkSize), kChunkSize);
                 sceKernelReleaseDirectMemory(r->chunks[i].phys, kChunkSize);
                 r->chunks[i].phys = -1;
+                if (g_committed_bytes >= kChunkSize) g_committed_bytes -= kChunkSize;
             }
         }
     }
@@ -911,6 +932,49 @@ def patch_gcenv(root: pathlib.Path) -> None:
 #endif""",
         "GC VirtualDecommit via ps5_vmem_decommit",
     )
+    replace_exact(
+        p,
+        "#if HAVE_SCHED_GETAFFINITY\n",
+        "#if HAVE_SCHED_GETAFFINITY && !defined(__PROSPERO__)\n",
+        "Skip dynamic CPU_ALLOC affinity init on PS5",
+    )
+    replace_exact(
+        p,
+        """bool GCToOSInterface::CanSetThreadAffinity()
+{
+    return HAVE_SCHED_SETAFFINITY || HAVE_PTHREAD_SETAFFINITY_NP;
+}""",
+        """bool GCToOSInterface::CanSetThreadAffinity()
+{
+#if defined(__PROSPERO__)
+    return false;
+#else
+    return HAVE_SCHED_SETAFFINITY || HAVE_PTHREAD_SETAFFINITY_NP;
+#endif
+}""",
+        "Disable CanSetThreadAffinity on PS5",
+    )
+    replace_exact(
+        p,
+        "#if HAVE_SCHED_SETAFFINITY || HAVE_PTHREAD_SETAFFINITY_NP\n",
+        "#if (HAVE_SCHED_SETAFFINITY || HAVE_PTHREAD_SETAFFINITY_NP) && !defined(__PROSPERO__)\n",
+        "Skip CPU_ALLOC in SetThreadAffinity on PS5",
+    )
+    replace_exact(
+        p,
+        "#if HAVE_SCHED_GETAFFINITY && HAVE_SCHED_SETAFFINITY\n",
+        "#if HAVE_SCHED_GETAFFINITY && HAVE_SCHED_SETAFFINITY && !defined(__PROSPERO__)\n",
+        "Skip CPU_ALLOC in ResetThreadAffinity on PS5",
+    )
+    replace_exact(
+        p,
+        "#elif defined(__FreeBSD__)\n    size_t inactive_count = 0, laundry_count = 0, free_count = 0;",
+        """#elif defined(__PROSPERO__)
+    available = ps5_vmem_available_physical_memory();
+#elif defined(__FreeBSD__)
+    size_t inactive_count = 0, laundry_count = 0, free_count = 0;""",
+        "Report PS5 Direct Memory availability in GetAvailablePhysicalMemory",
+    )
 
 
 def patch_module(root: pathlib.Path) -> None:
@@ -1136,15 +1200,27 @@ def patch_native_libs(root: pathlib.Path) -> None:
     glob_dir = root / "src/native/libs/System.Globalization.Native"
     (glob_dir / "ps5_glob_stub.c").write_text(
         """/* Invariant-mode globalization stub for PS5 (no ICU dependency). */
+#include <stddef.h>
+#include <string.h>
+
 int GlobalizationNative_LoadICU(void);
 int GlobalizationNative_InitICUFunctions(void* a, void* b, const char* c, const char* d);
 int GlobalizationNative_GetICUVersion(void);
+const void* GlobalizationResolveDllImport(const char* name);
 
 int GlobalizationNative_LoadICU(void) { return 0; }
 int GlobalizationNative_InitICUFunctions(void* a, void* b, const char* c, const char* d) {
     (void)a; (void)b; (void)c; (void)d; return 0;
 }
 int GlobalizationNative_GetICUVersion(void) { return 0; }
+
+const void* GlobalizationResolveDllImport(const char* name) {
+    if (!name) return NULL;
+    if (strcmp(name, "GlobalizationNative_LoadICU") == 0) return (const void*)&GlobalizationNative_LoadICU;
+    if (strcmp(name, "GlobalizationNative_InitICUFunctions") == 0) return (const void*)&GlobalizationNative_InitICUFunctions;
+    if (strcmp(name, "GlobalizationNative_GetICUVersion") == 0) return (const void*)&GlobalizationNative_GetICUVersion;
+    return NULL;
+}
 """,
         encoding="utf-8",
     )
@@ -1173,6 +1249,129 @@ endif()
     pthread_set_name_np(thread, threadName);
     return 0;""",
         "Use pthread_set_name_np on PS5 in minipal/thread.c",
+    )
+
+    # Enable FEATURE_EMULATED_TLS on PS5 (compiled with -femulated-tls) in vm/CMakeLists.txt & threadstatics.cpp
+    replace_exact(
+        root / "src/coreclr/vm/CMakeLists.txt",
+        "if(CLR_CMAKE_TARGET_ANDROID OR CLR_CMAKE_TARGET_OPENBSD)",
+        'if(CLR_CMAKE_TARGET_ANDROID OR CLR_CMAKE_TARGET_OPENBSD OR TOOLCHAIN STREQUAL "x86_64-sie-ps5")',
+        "Enable FEATURE_EMULATED_TLS for PS5 in vm/CMakeLists.txt",
+    )
+    replace_exact(
+        root / "src/coreclr/vm/threadstatics.cpp",
+        "#elif defined(TARGET_ANDROID)",
+        "#elif defined(TARGET_ANDROID) || defined(__PROSPERO__)",
+        "Disable native-TLS JIT optimization on PS5 (uses emulated TLS)",
+    )
+
+    # Avoid mlock() EPERM in memorybarrierprocesswide.c on PS5 (direct memory is wired/non-swappable)
+    p_mb = root / "src/native/minipal/memorybarrierprocesswide.c"
+    replace_exact(
+        p_mb,
+        '#include <minipal/memorybarrierprocesswide.h>\n',
+        '#include <minipal/memorybarrierprocesswide.h>\n#if defined(__PROSPERO__)\n#include <ps5platform/kernel.h>\n#endif\n',
+        "Include ps5platform/kernel.h in memorybarrierprocesswide.c",
+    )
+    replace_exact(
+        p_mb,
+        """    if (s_initializedMemoryBarrierSuccessfullyInitialized)
+    {
+        return true;
+    }
+
+#ifdef HOST_WASMARCH
+    // browser/wasm is currently single threaded""",
+        """    if (s_initializedMemoryBarrierSuccessfullyInitialized)
+    {
+        return true;
+    }
+
+#ifdef HOST_WASMARCH
+    // browser/wasm is currently single threaded
+#elif defined(__PROSPERO__)
+    s_pageSize = 16384;
+    void* va = NULL;
+    int64_t phys = -1;
+    int64_t total = (int64_t)sceKernelGetDirectMemorySize();
+    if (sceKernelReserveVirtualRange(&va, 65536, 0, 65536) != 0) return false;
+    if (sceKernelAllocateDirectMemory(0, total, 65536, 65536, 3 /* WB_ONION */, &phys) != 0) return false;
+    if (sceKernelMapDirectMemory(&va, 65536, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                 PS5_KERNEL_MAP_FIXED, phys, 65536) != 0) return false;
+    g_helperPage = (uint8_t*)va;
+    if (pthread_mutex_init(&g_flushProcessWriteBuffersMutex, NULL) != 0) return false;""",
+        "Use wired PS5 direct memory helper page (no mlock) in memorybarrierprocesswide.c",
+    )
+    replace_exact(
+        p_mb,
+        """    assert(s_initializedMemoryBarrierSuccessfullyInitialized);
+
+#ifdef HOST_WASMARCH
+    // browser/wasm is currently single threaded""",
+        """    assert(s_initializedMemoryBarrierSuccessfullyInitialized);
+
+#ifdef HOST_WASMARCH
+    // browser/wasm is currently single threaded
+#elif defined(__PROSPERO__)
+    pthread_mutex_lock(&g_flushProcessWriteBuffersMutex);
+    sceKernelMprotect(g_helperPage, s_pageSize, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
+    __sync_add_and_fetch((size_t*)g_helperPage, 1);
+    sceKernelMprotect(g_helperPage, s_pageSize, 0);
+    pthread_mutex_unlock(&g_flushProcessWriteBuffersMutex);""",
+        "Use sceKernelMprotect in minipal_memory_barrier_process_wide on PS5",
+    )
+
+    # Fast-path static P/Invoke lookup directly inside DefaultResolveDllImport on PS5
+    replace_exact(
+        root / "src/coreclr/vm/pinvokeoverride.cpp",
+        'extern "C" const void* GlobalizationResolveDllImport(const char* name);\n',
+        '''extern "C" const void* GlobalizationResolveDllImport(const char* name);
+#if defined(__PROSPERO__)
+extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_module(const char* name);
+extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_symbol(void* mod, const char* sym);
+#endif
+''',
+        "Declare PS5 static P/Invoke hooks in pinvokeoverride.cpp",
+    )
+    replace_exact(
+        root / "src/coreclr/vm/pinvokeoverride.cpp",
+        """    return nullptr;
+}
+
+void PInvokeOverride::SetPInvokeOverride""",
+        """#if defined(__PROSPERO__)
+    if (pal_ps5_lookup_static_module != nullptr && pal_ps5_lookup_static_symbol != nullptr)
+    {
+        void* mod = pal_ps5_lookup_static_module(libraryName);
+        if (mod != nullptr)
+        {
+            void* sym = pal_ps5_lookup_static_symbol(mod, entrypointName);
+            if (sym != nullptr)
+            {
+                return sym;
+            }
+        }
+    }
+#endif
+    return nullptr;
+}
+
+void PInvokeOverride::SetPInvokeOverride""",
+        "Fast-path static P/Invoke resolution on PS5 in pinvokeoverride.cpp",
+    )
+
+    # Avoid missing dl_iterate_phdr in stresslog.cpp and missing mkfifo in twowaypipe.cpp on PS5
+    replace_exact(
+        root / "src/coreclr/utilcode/stresslog.cpp",
+        "#else\n    dl_iterate_phdr(CopyModuleDataCallback, &param);\n#endif",
+        "#elif defined(__PROSPERO__)\n    (void)param;\n#else\n    dl_iterate_phdr(CopyModuleDataCallback, &param);\n#endif",
+        "Skip dl_iterate_phdr on PS5 in stresslog.cpp",
+    )
+    replace_exact(
+        root / "src/coreclr/debug/debug-pal/unix/twowaypipe.cpp",
+        "#ifdef TARGET_WASI\nstatic inline int mkfifo",
+        "#if defined(TARGET_WASI) || defined(__PROSPERO__)\nstatic inline int mkfifo",
+        "Enable mkfifo stub on PS5 in twowaypipe.cpp",
     )
 
     # Fix upstream missing include when FEATURE_PERFTRACING=0 in proftoeeinterfaceimpl.cpp

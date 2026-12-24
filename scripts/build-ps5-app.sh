@@ -80,12 +80,24 @@ radv_link_recipe "$PS5_VULKAN" "$SDK" "$RADV_ARCHIVE" || exit 2
 
 CLR_ARCHIVES=()
 while IFS= read -r a; do
+    base="$(basename "$a")"
+    case "$base" in
+        *_dac.a|*-dbi.a|*_ppdb.a|*nohost*.a|*_mergeable.a|libclrgc*.a|libz.a|libzlib*.a|libclrjit.a)
+            continue
+            ;;
+    esac
     CLR_ARCHIVES+=("$a")
 done < <(find "$CLR_DIR/native" -maxdepth 1 -name '*.a' | sort)
 
+cat > "$WORK/gen/ps5-hide-exports.map" <<'EOF'
+{
+    local: *;
+};
+EOF
+
 "$SDK/bin/prospero-lld" \
     "${radv_linker_script[@]}" --eh-frame-hdr -z nodynamic-undefined-weak "${radv_link_flags[@]}" \
-    --version-script "$NATIVE/app-symbols.map" --exclude-libs=ALL \
+    --version-script "$WORK/gen/ps5-hide-exports.map" --exclude-libs=ALL \
     -e _start -o "$WORK/llvm-pie.elf" \
     "$WORK/obj/app_crt.o" "$WORK/obj/app_cpp_runtime.o" \
     "$WORK/obj/main.o" "$WORK/obj/ps5_compat_shims.o" "$WORK/obj/ps5_pinvoke_tables.o" \

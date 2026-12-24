@@ -41,8 +41,20 @@ jobs:
             https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
           bash tools/setup-native-dependencies.sh
 
-      - name: Cache PS5 static zlib + OpenSSL
-        uses: actions/cache@v4
+      - name: Restore PS5 static zlib + OpenSSL cache
+        id: cache-ssl
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/coreclr-ps5-work/ps5-rootfs/usr/local
+          key: ps5-zlib-1.3.2-openssl-3.4.1-v1
+
+      - name: Build PS5 static zlib + OpenSSL (if cache miss)
+        if: steps.cache-ssl.outputs.cache-hit != 'true'
+        run: bash scripts/build-coreclr-ps5.sh --deps-only
+
+      - name: Save PS5 static zlib + OpenSSL cache
+        if: steps.cache-ssl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
           path: ~/coreclr-ps5-work/ps5-rootfs/usr/local
           key: ps5-zlib-1.3.2-openssl-3.4.1-v1
