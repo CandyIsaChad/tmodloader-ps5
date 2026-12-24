@@ -1268,6 +1268,14 @@ int32_t SystemNative_GetFileSystemTypeNameForMountPoint(
         "Skip unused cross-arch JITs on PS5",
     )
 
+    # Use pal_networkstatistics_wasm.c on PS5 (FreeBSD 11 xinpcb differs from FreeBSD 12+ and PS5 exposes no kernel TCP stats)
+    replace_exact(
+        root / "src/native/libs/System.Native/CMakeLists.txt",
+        "        pal_networkstatistics.c\n",
+        '        $<IF:$<STREQUAL:${TOOLCHAIN},x86_64-sie-ps5>,pal_networkstatistics_wasm.c,pal_networkstatistics.c>\n',
+        "Use pal_networkstatistics_wasm.c on PS5",
+    )
+
     # Use pal_crossprocessmutex_unsupported.c on PS5 (no cross-process robust mutexes in libkernel)
     replace_exact(
         root / "src/native/libs/System.Native/CMakeLists.txt",
