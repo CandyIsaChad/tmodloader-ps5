@@ -108,3 +108,9 @@ int hid_get_item(void *s, void *h) { (void)s; (void)h; return 0; }
 int hid_get_data(const void *p, const void *h) { (void)p; (void)h; return 0; }
 int hid_get_report_id(int fd) { (void)fd; return -1; }
 int hid_report_size(void *d, int k, int id) { (void)d; (void)k; (void)id; return 0; }
+
+/* Stack protector symbols for CoreCLR objects compiled with -fstack-protector-strong */
+uintptr_t __stack_chk_guard = 0x595e9fbd94fda766ULL;
+__attribute__((noreturn)) void __stack_chk_fail(void) {
+    __builtin_trap();
+}

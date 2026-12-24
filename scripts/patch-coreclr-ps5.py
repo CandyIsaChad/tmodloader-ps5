@@ -1137,6 +1137,20 @@ endif()
         "Use pthread_set_name_np on PS5 in minipal/thread.c",
     )
 
+    # Fix upstream missing include when FEATURE_PERFTRACING=0 in proftoeeinterfaceimpl.cpp
+    replace_exact(
+        root / "src/coreclr/vm/proftoeeinterfaceimpl.cpp",
+        """#ifdef FEATURE_PERFTRACING
+#include "eventpipeadapter.h"
+#include "ProcessEnvironment.h"
+#endif // FEATURE_PERFTRACING""",
+        """#include "ProcessEnvironment.h"
+#ifdef FEATURE_PERFTRACING
+#include "eventpipeadapter.h"
+#endif // FEATURE_PERFTRACING""",
+        "Include ProcessEnvironment.h unconditionally when FEATURE_PERFTRACING=0",
+    )
+
     # Skip test-watchdog on PS5
     replace_exact(
         root / "src/coreclr/CMakeLists.txt",
