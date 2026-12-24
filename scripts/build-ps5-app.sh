@@ -138,7 +138,7 @@ EOF
     --wrap=_exit --wrap=exit --wrap=abort \
     --wrap=dlopen --wrap=dlsym --wrap=dlclose --wrap=minipal_getexepath --wrap=sysconf --wrap=ps5_dladdr \
     --wrap=memcpy --wrap=fcntl --wrap=_ZN15VMToOSInterface8OpenFileEPKDsb \
-    --wrap=ps5_getaddrinfo --wrap=ps5_freeaddrinfo --wrap=ps5_readdir --wrap=readdir --wrap=lstat --wrap=chdir --wrap=getcwd --wrap=sceKernelAllocateDirectMemory --wrap=ps5_vmem_decommit --wrap=madvise --wrap=minipal_memory_barrier_process_wide \
+    --wrap=ps5_getaddrinfo --wrap=ps5_freeaddrinfo --wrap=ps5_readdir --wrap=readdir --wrap=lstat --wrap=chdir --wrap=getcwd --wrap=sceKernelAllocateDirectMemory --wrap=ps5_vmem_reserve --wrap=ps5_vmem_reserve_in_range --wrap=ps5_vmem_commit --wrap=ps5_vmem_decommit --wrap=madvise --wrap=minipal_memory_barrier_process_wide \
     --wrap=_ZN15GCToOSInterface10DebugBreakEv \
     --version-script "$WORK/gen/ps5-hide-exports.map" --exclude-libs=ALL \
     -e _start -o "$WORK/llvm-pie.elf" \

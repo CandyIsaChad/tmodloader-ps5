@@ -885,6 +885,7 @@ void freeifaddrs(struct ifaddrs *ifa) {
 }
 
 #include <stdbool.h>
+extern void tml_ps5_log(const char *msg);
 /* Upgrade legacy PS4-style type 3 (WC_GARLIC, uncached on PS5!) in CoreCLR's
  * ps5_vmem_commit to PS5_KERNEL_DIRECT_TYPE_CPU (12, full L1/L2/L3 WB cached).
  * Gives a ~50x-100x speedup for GC heap reads and RyuJIT code execution. */
@@ -897,8 +898,52 @@ int32_t __wrap_sceKernelAllocateDirectMemory(int64_t search_start, int64_t searc
     if (memory_type == 3) {
         memory_type = PS5_KERNEL_DIRECT_TYPE_CPU; /* 12 */
     }
-    return __real_sceKernelAllocateDirectMemory(search_start, search_end, length, alignment,
-                                                memory_type, physical_start);
+    int32_t rc = __real_sceKernelAllocateDirectMemory(search_start, search_end, length, alignment,
+                                                      memory_type, physical_start);
+    if (rc != 0) {
+        char buf[192];
+        snprintf(buf, sizeof(buf), "[SHIM] sceKernelAllocateDirectMemory(len=0x%zx, align=0x%zx, type=%d) FAILED rc=0x%x",
+                 length, alignment, memory_type, (unsigned)rc);
+        tml_ps5_log(buf);
+    }
+    return rc;
+}
+
+extern void *__real_ps5_vmem_reserve(void *preferred_addr, size_t size, size_t alignment, uintptr_t near_anchor);
+extern void *__real_ps5_vmem_reserve_in_range(uintptr_t range_start, uintptr_t range_end, size_t size);
+extern bool  __real_ps5_vmem_commit(void *addr, size_t size, int posix_prot);
+
+void *__wrap_ps5_vmem_reserve(void *preferred_addr, size_t size, size_t alignment, uintptr_t near_anchor) {
+    void *p = __real_ps5_vmem_reserve(preferred_addr, size, alignment, near_anchor);
+    if (!p) {
+        char buf[192];
+        snprintf(buf, sizeof(buf), "[SHIM] ps5_vmem_reserve(pref=%p, sz=0x%zx, align=0x%zx, anchor=0x%lx) FAILED errno=%d",
+                 preferred_addr, size, alignment, (unsigned long)near_anchor, errno);
+        tml_ps5_log(buf);
+    }
+    return p;
+}
+
+void *__wrap_ps5_vmem_reserve_in_range(uintptr_t range_start, uintptr_t range_end, size_t size) {
+    void *p = __real_ps5_vmem_reserve_in_range(range_start, range_end, size);
+    if (!p) {
+        char buf[192];
+        snprintf(buf, sizeof(buf), "[SHIM] ps5_vmem_reserve_in_range([0x%lx..0x%lx), sz=0x%zx) FAILED errno=%d",
+                 (unsigned long)range_start, (unsigned long)range_end, size, errno);
+        tml_ps5_log(buf);
+    }
+    return p;
+}
+
+bool __wrap_ps5_vmem_commit(void *addr, size_t size, int posix_prot) {
+    bool ok = __real_ps5_vmem_commit(addr, size, posix_prot);
+    if (!ok) {
+        char buf[192];
+        snprintf(buf, sizeof(buf), "[SHIM] ps5_vmem_commit(addr=%p, sz=0x%zx, prot=0x%x) FAILED errno=%d",
+                 addr, size, posix_prot, errno);
+        tml_ps5_log(buf);
+    }
+    return ok;
 }
 
 /* Safe ps5_vmem_decommit: zero committed writable pages in-place without
@@ -933,7 +978,6 @@ int __wrap_madvise(void *addr, size_t len, int advice) {
     return -1;
 }
 
-extern void tml_ps5_log(const char *msg);
 extern int __real_lstat(const char *path, struct stat *buf);
 int __wrap_lstat(const char *path, struct stat *buf) {
     int rc = __real_lstat(path, buf);
