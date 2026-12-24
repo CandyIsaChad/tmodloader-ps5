@@ -1189,6 +1189,73 @@ endif()
         "Include ProcessEnvironment.h unconditionally when FEATURE_PERFTRACING=0",
     )
 
+    # Replace pal_mount.c with clean PS5 statvfs implementation (PS5 has no getmntinfo/getfsstat)
+    (root / "src/native/libs/System.Native/pal_mount.c").write_text(
+        """/* PS5 mount point & filesystem info implementation using statvfs (libps5platform). */
+#include "pal_config.h"
+#include "pal_mount.h"
+#include "pal_utilities.h"
+#include "pal_safecrt.h"
+#include <assert.h>
+#include <string.h>
+#include <sys/statvfs.h>
+
+int32_t SystemNative_GetAllMountPoints(MountPointFound onFound, void* context)
+{
+    if (onFound != NULL)
+    {
+        onFound(context, "/");
+        onFound(context, "/app0");
+        onFound(context, "/data");
+    }
+    return 0;
+}
+
+int32_t SystemNative_GetSpaceInfoForMountPoint(const char* name, MountPointInformation* mpi)
+{
+    assert(name != NULL);
+    assert(mpi != NULL);
+
+    struct statvfs stats;
+    memset(&stats, 0, sizeof(struct statvfs));
+    int result = statvfs(name, &stats);
+    if (result == 0)
+    {
+        uint64_t bsize = (uint64_t)(stats.f_frsize ? stats.f_frsize : stats.f_bsize);
+        mpi->AvailableFreeSpace = bsize * (uint64_t)(stats.f_bavail);
+        mpi->TotalFreeSpace = bsize * (uint64_t)(stats.f_bfree);
+        mpi->TotalSize = bsize * (uint64_t)(stats.f_blocks);
+    }
+    else
+    {
+        memset(mpi, 0, sizeof(MountPointInformation));
+    }
+    return result;
+}
+
+int32_t SystemNative_GetFileSystemTypeNameForMountPoint(
+    const char* name, char* formatNameBuffer, int32_t bufferLength, int64_t* formatType)
+{
+    (void)name;
+    assert((formatNameBuffer != NULL) && (formatType != NULL));
+    assert(bufferLength > 0);
+    SafeStringCopy(formatNameBuffer, Int32ToSizeT(bufferLength), "pfs");
+    *formatType = -1;
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    print("Wrote PS5 src/native/libs/System.Native/pal_mount.c")
+
+    # Skip building 6 unused cross-arch JITs (wasm, arm64, arm, win_x86, win_x64, unix_x64) on PS5
+    replace_exact(
+        root / "src/coreclr/jit/CMakeLists.txt",
+        "# Enable profile guided optimization\nadd_pgo(clrjit)\n",
+        '# Enable profile guided optimization\nadd_pgo(clrjit)\nif (TOOLCHAIN STREQUAL "x86_64-sie-ps5")\n  return()\nendif()\n',
+        "Skip unused cross-arch JITs on PS5",
+    )
+
     # Use pal_crossprocessmutex_unsupported.c on PS5 (no cross-process robust mutexes in libkernel)
     replace_exact(
         root / "src/native/libs/System.Native/CMakeLists.txt",
