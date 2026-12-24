@@ -756,7 +756,8 @@ def patch_doublemapping(root: pathlib.Path) -> None:
     replace_exact(
         p,
         """void* VMToOSInterface::CreateTemplate(void* pImageTemplate, size_t templateSize, void (*codePageGenerator)(uint8_t* pageBase, uint8_t* pageBaseRX, size_t size))
-{""",
+{
+#if defined(TARGET_APPLE)""",
         """void* VMToOSInterface::CreateTemplate(void* pImageTemplate, size_t templateSize, void (*codePageGenerator)(uint8_t* pageBase, uint8_t* pageBaseRX, size_t size))
 {
 #if defined(__PROSPERO__)
@@ -768,37 +769,39 @@ def patch_doublemapping(root: pathlib.Path) -> None:
         return pMem;
     }
     return pImageTemplate;
-#endif""",
+#elif defined(TARGET_APPLE)""",
         "CreateTemplate on PS5",
     )
     replace_exact(
         p,
         """void* VMToOSInterface::AllocateThunksFromTemplate(void* pTemplate, size_t templateSize, void* pStartSpecification, void (*dataPageGenerator)(uint8_t* pageBase, size_t size))
-{""",
+{
+#if defined(TARGET_APPLE)""",
         """void* VMToOSInterface::AllocateThunksFromTemplate(void* pTemplate, size_t templateSize, void* pStartSpecification, void (*dataPageGenerator)(uint8_t* pageBase, size_t size))
 {
 #if defined(__PROSPERO__)
-    void* pStart = ps5_vmem_alloc(pStartSpecification, templateSize * 2, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                  (uintptr_t)&VMToOSInterface::AllocateThunksFromTemplate);
-    if (pStart == NULL) return NULL;
-    memcpy(pStart, pTemplate, templateSize);
+    void* ps5Start = ps5_vmem_alloc(pStartSpecification, templateSize * 2, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                    (uintptr_t)&VMToOSInterface::AllocateThunksFromTemplate);
+    if (ps5Start == NULL) return NULL;
+    memcpy(ps5Start, pTemplate, templateSize);
     if (dataPageGenerator)
     {
-        dataPageGenerator(((uint8_t*)pStart) + templateSize, templateSize);
+        dataPageGenerator(((uint8_t*)ps5Start) + templateSize, templateSize);
     }
-    return pStart;
-#endif""",
+    return ps5Start;
+#elif defined(TARGET_APPLE)""",
         "AllocateThunksFromTemplate on PS5",
     )
     replace_exact(
         p,
         """bool VMToOSInterface::FreeThunksFromTemplate(void* thunks, size_t templateSize)
-{""",
+{
+#ifdef TARGET_APPLE""",
         """bool VMToOSInterface::FreeThunksFromTemplate(void* thunks, size_t templateSize)
 {
 #if defined(__PROSPERO__)
     return ps5_vmem_release(thunks, templateSize * 2);
-#endif""",
+#elif defined(TARGET_APPLE)""",
         "FreeThunksFromTemplate on PS5",
     )
 
@@ -841,14 +844,12 @@ def patch_gcenv(root: pathlib.Path) -> None:
     )
     replace_exact(
         p,
-        """    int rc = sysctl(mib, 2, &g_totalPhysicalMemSize, &length, NULL, 0);""",
-        """#if defined(__PROSPERO__)
-    (void)mib; (void)length;
+        """    // Get the physical memory size
+#if HAVE_SYSCONF && HAVE__SC_PHYS_PAGES""",
+        """    // Get the physical memory size
+#if defined(__PROSPERO__)
     g_totalPhysicalMemSize = ps5_vmem_total_physical_memory();
-    int rc = 0;
-#else
-    int rc = sysctl(mib, 2, &g_totalPhysicalMemSize, &length, NULL, 0);
-#endif""",
+#elif HAVE_SYSCONF && HAVE__SC_PHYS_PAGES""",
         "Report PS5 Direct Memory size to GC",
     )
     replace_exact(
@@ -917,6 +918,7 @@ def patch_module(root: pathlib.Path) -> None:
     hooks = """#if defined(__PROSPERO__)
 extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_module(const char* name) { (void)name; return nullptr; }
 extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_symbol(void* mod, const char* sym) { (void)mod; (void)sym; return nullptr; }
+static inline bool ps5_is_static_mod(void* h) { return (((uintptr_t)h) & 0xFFFFFFFF00000000ULL) == 0x5053350000000000ULL; }
 #endif
 """
     replace_exact(
@@ -967,10 +969,11 @@ extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_symbol(void* mod, c
         ProcAddress = (FARPROC) dlsym(module->dl_handle, lpProcName);
     }""",
         """#if defined(__PROSPERO__)
-    if (ProcAddress == nullptr)
+    if (ps5_is_static_mod(module->dl_handle))
     {
         ProcAddress = (FARPROC) pal_ps5_lookup_static_symbol(module->dl_handle, lpProcName);
     }
+    else
 #endif
     // If we aren't looking inside the PAL or we didn't find a PAL_ variant
     // inside the PAL, fall back to a normal search.
@@ -978,7 +981,41 @@ extern "C" __attribute__((weak)) void* pal_ps5_lookup_static_symbol(void* mod, c
     {
         ProcAddress = (FARPROC) dlsym(module->dl_handle, lpProcName);
     }""",
-        "Hook GetProcAddress for static PS5 symbols",
+        "Hook GetProcAddress for static PS5 symbols without passing fake handle to dlsym",
+    )
+    replace_exact(
+        p,
+        """    if (module->dl_handle && 0 != dlclose(module->dl_handle))""",
+        """#if defined(__PROSPERO__)
+    if (module->dl_handle && !ps5_is_static_mod(module->dl_handle) && 0 != dlclose(module->dl_handle))
+#else
+    if (module->dl_handle && 0 != dlclose(module->dl_handle))
+#endif""",
+        "Avoid dlclose on static PS5 module handle in LOADFreeLibrary",
+    )
+    replace_exact(
+        p,
+        """            dlclose(dl_handle);
+            *pIsAlreadyLoaded = TRUE;""",
+        """#if defined(__PROSPERO__)
+            if (!ps5_is_static_mod(dl_handle)) dlclose(dl_handle);
+#else
+            dlclose(dl_handle);
+#endif
+            *pIsAlreadyLoaded = TRUE;""",
+        "Avoid dlclose on already-loaded static PS5 module handle",
+    )
+    replace_exact(
+        p,
+        """    /* We now get the address of DllMain if the module contains one. */
+    module->pDllMain = (PDLLMAIN)dlsym(module->dl_handle, "DllMain");""",
+        """    /* We now get the address of DllMain if the module contains one. */
+#if defined(__PROSPERO__)
+    module->pDllMain = ps5_is_static_mod(module->dl_handle) ? nullptr : (PDLLMAIN)dlsym(module->dl_handle, "DllMain");
+#else
+    module->pDllMain = (PDLLMAIN)dlsym(module->dl_handle, "DllMain");
+#endif""",
+        "Avoid dlsym(DllMain) on static PS5 module handle",
     )
 
 
