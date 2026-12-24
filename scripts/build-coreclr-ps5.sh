@@ -80,6 +80,7 @@ fi
 python3 "$ROOT_DIR/scripts/patch-coreclr-ps5.py" "$RUNTIME_DIR"
 
 echo "==> 5/5 Building CoreCLR static + RyuJIT + native libs + managed BCL (freebsd-x64 / x86_64-sie-ps5)..."
+export PATH="$SDK/bin:$PATH"
 export ROOTFS_DIR="$ROOTFS"
 export TOOLCHAIN="x86_64-sie-ps5"
 export TARGET_BUILD_ARCH="x64"

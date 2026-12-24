@@ -49,6 +49,8 @@ echo "==> 2/6 Compiling PS5 host sources & CRT..."
 cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
     -I"$CLR_DIR/include" -I"$DEPS_DIR/include" \
     -c "$ROOT/src/main.c" -o "$WORK/obj/main.o"
+cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
+    -c "$ROOT/src/ps5_compat_shims.c" -o "$WORK/obj/ps5_compat_shims.o"
 cc -std=c11 -O2 -ffunction-sections -fdata-sections \
     -c "$WORK/gen/ps5_pinvoke_tables.c" -o "$WORK/obj/ps5_pinvoke_tables.o"
 cc -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
@@ -77,11 +79,11 @@ while IFS= read -r a; do
 done < <(find "$CLR_DIR/native" -maxdepth 1 -name '*.a' | sort)
 
 "$SDK/bin/prospero-lld" \
-    "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" \
+    "${radv_linker_script[@]}" --eh-frame-hdr -z nodynamic-undefined-weak "${radv_link_flags[@]}" \
     --version-script "$NATIVE/app-symbols.map" --exclude-libs=ALL \
     -e _start -o "$WORK/llvm-pie.elf" \
     "$WORK/obj/app_crt.o" "$WORK/obj/app_cpp_runtime.o" \
-    "$WORK/obj/main.o" "$WORK/obj/ps5_pinvoke_tables.o" \
+    "$WORK/obj/main.o" "$WORK/obj/ps5_compat_shims.o" "$WORK/obj/ps5_pinvoke_tables.o" \
     "$WORK/stubs/libSceAgc.so" "$WORK/stubs/libSceAgcDriver.so" "$WORK/stubs/libSceMouse.so" \
     --start-group \
         "${CLR_ARCHIVES[@]}" \

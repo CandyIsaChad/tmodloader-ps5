@@ -1023,7 +1023,6 @@ def patch_toolchain(root: pathlib.Path) -> None:
     set(CMAKE_ASM_COMPILER_TARGET ${TOOLCHAIN})
     set(CMAKE_SYSROOT "${CROSS_ROOTFS}")
     if(TOOLCHAIN STREQUAL "x86_64-sie-ps5")
-      set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
       list(APPEND CMAKE_PREFIX_PATH "${CROSS_ROOTFS}/usr/local" "${CROSS_ROOTFS}/usr")
       set(OPENSSL_ROOT_DIR "${CROSS_ROOTFS}/usr/local")
       set(OPENSSL_USE_STATIC_LIBS TRUE)
@@ -1037,10 +1036,18 @@ def patch_toolchain(root: pathlib.Path) -> None:
       set(PS5_COMMON_FLAGS "-fno-stack-protector -fno-plt -femulated-tls -fdenormal-fp-math=ieee -fvisibility-nodllstorageclass=default -isystem ${CROSS_ROOTFS}/usr/include/c++/v1 -isystem ${CROSS_ROOTFS}/usr/include -isystem ${CROSS_ROOTFS}/usr/local/include")
       set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${PS5_COMMON_FLAGS}")
       set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PS5_COMMON_FLAGS}")
-      set(PS5_LINK_FLAGS "-fuse-ld=lld -nostdlib -Wl,--unresolved-symbols=ignore-all")
-      set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
-      set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
-      set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
+      get_property(_ps5_in_try_compile GLOBAL PROPERTY IN_TRY_COMPILE)
+      if(_ps5_in_try_compile)
+        set(PS5_TRY_DEFSYMS "-Wl,--defsym=gmtime_r=ps5_gmtime_r -Wl,--defsym=localtime_r=ps5_localtime_r -Wl,--defsym=arc4random_buf=ps5_arc4random_buf -Wl,--defsym=dladdr=ps5_dladdr -Wl,--defsym=utimensat=ps5_utimensat -Wl,--defsym=futimens=ps5_futimens -Wl,--defsym=clock_nanosleep=ps5_clock_nanosleep -Wl,--defsym=getaddrinfo=ps5_getaddrinfo -Wl,--defsym=freeaddrinfo=ps5_freeaddrinfo -Wl,--defsym=statvfs=ps5_statvfs -Wl,--defsym=fstatvfs=ps5_fstatvfs -Wl,--defsym=opendir=ps5_opendir -Wl,--defsym=readdir=ps5_readdir -Wl,--defsym=closedir=ps5_closedir -Wl,--defsym=getpwuid_r=ps5_getpwuid_r -Wl,--defsym=posix_fallocate=ps5_posix_fallocate -Wl,--defsym=access=ps5_access")
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -nostdlib -Wl,-e,main -L${CROSS_ROOTFS}/usr/lib ${PS5_TRY_DEFSYMS}")
+        set(CMAKE_C_STANDARD_LIBRARIES "${CROSS_ROOTFS}/usr/lib/libps5platform.a -lkernel -lc_stub_weak")
+        set(CMAKE_CXX_STANDARD_LIBRARIES "${CROSS_ROOTFS}/usr/lib/libps5platform.a -lkernel -lc_stub_weak")
+      else()
+        set(PS5_LINK_FLAGS "-nostdlib -Wl,--unresolved-symbols=ignore-all")
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
+        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
+        set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${PS5_LINK_FLAGS}")
+      endif()
     else()
       set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=lld")
       set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=lld")
@@ -1116,6 +1123,18 @@ if (TOOLCHAIN STREQUAL "x86_64-sie-ps5")
 endif()
 """,
         "Stub System.Globalization.Native-Static on PS5 (invariant mode)",
+    )
+
+    # Use pthread_set_name_np on PS5 in minipal/thread.c
+    replace_exact(
+        root / "src/native/minipal/thread.c",
+        """#elif defined(__OpenBSD__)
+    pthread_set_name_np(thread, threadName);
+    return 0;""",
+        """#elif defined(__OpenBSD__) || defined(__PROSPERO__)
+    pthread_set_name_np(thread, threadName);
+    return 0;""",
+        "Use pthread_set_name_np on PS5 in minipal/thread.c",
     )
 
     # Skip test-watchdog on PS5

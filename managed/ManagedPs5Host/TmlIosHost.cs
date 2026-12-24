@@ -178,7 +178,7 @@ public static class TmlIosHost
                 {
                     Log($"[TmlHost] Warning: tml_get_native_screen_pixels failed: {ex.Message}");
                 }
-                Log($"[TmlHost] Native iOS screen pixels: {s_nativeScreenW}x{s_nativeScreenH} (scale={s_nativeScreenScale:0.##}x)");
+                Log($"[TmlHost] Native PS5 display pixels: {s_nativeScreenW}x{s_nativeScreenH} (scale={s_nativeScreenScale:0.##}x)");
 
                 string tmlDllPath = Path.Combine(s_tmlDir, "tModLoader.dll");
                 if (!File.Exists(tmlDllPath))
@@ -247,12 +247,12 @@ public static class TmlIosHost
         {
             Directory.SetCurrentDirectory(s_tmlDir);
 
-            Environment.SetEnvironmentVariable("FNA3D_FORCE_DRIVER", "Metal");
-            Environment.SetEnvironmentVariable("SDL_GPU_DRIVER", "metal");
-            Environment.SetEnvironmentVariable("FNA_GRAPHICS_ENABLE_HIGHDPI", "1");
-            Environment.SetEnvironmentVariable("SDL_VIDEO_DRIVER", "uikit");
-            Environment.SetEnvironmentVariable("SDL_VIDEODRIVER", "uikit");
-            Environment.SetEnvironmentVariable("SDL_IOS_HIDE_HOME_INDICATOR", "1");
+            Environment.SetEnvironmentVariable("FNA3D_FORCE_DRIVER", "SDL");
+            Environment.SetEnvironmentVariable("SDL_GPU_DRIVER", "vulkan");
+            Environment.SetEnvironmentVariable("SDL_VIDEO_DRIVER", "ps5");
+            Environment.SetEnvironmentVariable("SDL_VIDEODRIVER", "ps5");
+            Environment.SetEnvironmentVariable("SDL_AUDIO_DRIVER", "ps5");
+            Environment.SetEnvironmentVariable("SDL_AUDIODRIVER", "ps5");
             Environment.SetEnvironmentVariable("FNA_WORKAROUND_WINDOW_RESIZABLE", "1");
 
             Type? programType = s_tmlAssembly.GetType("Terraria.Program", throwOnError: false);
@@ -279,7 +279,7 @@ public static class TmlIosHost
             IosModBrowserBackend.AttachLauncherSteamSession();
             Log($"[TmlHost] GC mode: LatencyMode={GCSettings.LatencyMode}, ServerGC={GCSettings.IsServerGC}");
 
-            Log($"[TmlHost] Invoking Terraria.Program.LaunchGame on UIKit main thread (cwd={s_tmlDir}, content={s_terrariaContentDir})...");
+            Log($"[TmlHost] Invoking Terraria.Program.LaunchGame on PS5 main thread (cwd={s_tmlDir}, content={s_terrariaContentDir})...");
             launchGame.Invoke(null, new object[] { args, false });
             Log("[TmlHost] Terraria.Program.LaunchGame exited cleanly.");
             return 0;
@@ -314,8 +314,10 @@ public static class TmlIosHost
                 lowerRel.Contains("/buildhost-net472/", StringComparison.Ordinal) ||
                 lowerRel.Contains("/runtimes/win/", StringComparison.Ordinal) ||
                 lowerRel.Contains("/runtimes/win-", StringComparison.Ordinal) ||
-                lowerRel.Contains("/runtimes/linux/", StringComparison.Ordinal) ||
-                lowerRel.Contains("/runtimes/linux-", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/osx/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/osx-", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/ios/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/ios-", StringComparison.Ordinal) ||
                 lowerRel.Contains("/runtimes/browser/", StringComparison.Ordinal) ||
                 lowerRel.Contains("/runtimes/browser-", StringComparison.Ordinal))
             {
@@ -329,19 +331,19 @@ public static class TmlIosHost
             }
 
             int priority = defaultPriority;
-            if (lowerRel.Contains("/runtimes/ios/lib/", StringComparison.Ordinal) ||
-                lowerRel.Contains("/runtimes/ios-arm64/lib/", StringComparison.Ordinal))
+            if (lowerRel.Contains("/runtimes/freebsd/lib/", StringComparison.Ordinal) ||
+                lowerRel.Contains("/runtimes/freebsd-x64/lib/", StringComparison.Ordinal))
             {
                 priority = 100;
             }
-            else if (lowerRel.Contains("/runtimes/osx/lib/", StringComparison.Ordinal) ||
-                     lowerRel.Contains("/runtimes/osx-arm64/lib/", StringComparison.Ordinal))
-            {
-                priority = 90;
-            }
             else if (lowerRel.Contains("/runtimes/unix/lib/", StringComparison.Ordinal))
             {
-                priority = 80;
+                priority = 95;
+            }
+            else if (lowerRel.Contains("/runtimes/linux-x64/lib/", StringComparison.Ordinal) ||
+                     lowerRel.Contains("/runtimes/linux/lib/", StringComparison.Ordinal))
+            {
+                priority = 90;
             }
 
             string name = Path.GetFileNameWithoutExtension(path);
