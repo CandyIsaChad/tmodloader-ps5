@@ -334,6 +334,7 @@ int main(int argc, char **argv) {
     mkdir_p("/data/tmodloader/Players");
     mkdir_p("/data/tmodloader/Worlds");
     mkdir_p("/data/tmodloader/Mods");
+    mkdir_p("/data/tmodloader/radv-shader-cache");
 
     g_log_fp = fopen("/app0/tml_ps5.log", "w");
     if (g_log_fp) chmod("/app0/tml_ps5.log", 0666);
@@ -411,14 +412,14 @@ int main(int argc, char **argv) {
     setenv("DOTNET_UseGCWriteBarrierCopy", "0", 1);
     setenv("DOTNET_GCWriteBarrier", "3", 1);
     setenv("DOTNET_EnableCrashReport", "0", 1);
-    setenv("DOTNET_gcConcurrent", "0", 1);
+    setenv("DOTNET_gcConcurrent", "1", 1); /* Background Gen2 GC eliminates 300-600ms mid-fight stutters */
     setenv("DOTNET_GCDynamicAdaptationMode", "0", 1);
     setenv("DOTNET_GCHeapHardLimit", "0x180000000", 1); /* 6 GiB GC cap inside 11.4 GiB DMEM */
     setenv("SDL_VIDEO_DRIVER", "ps5", 1);
     setenv("SDL_AUDIO_DRIVER", "ps5", 1);
     setenv("FNA3D_FORCE_DRIVER", "SDL", 1);
     setenv("SDL_GPU_DRIVER", "vulkan", 1);
-    setenv("MESA_SHADER_CACHE_DIR", "/app0/radv-shader-cache", 1);
+    setenv("MESA_SHADER_CACHE_DIR", "/data/tmodloader/radv-shader-cache", 1);
 
     int tpa_count = 0;
     char *tpa = build_tpa_list("/app0/dotnet", &tpa_count);

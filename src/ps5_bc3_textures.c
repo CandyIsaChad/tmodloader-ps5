@@ -45,10 +45,11 @@ extern void __real_FNA3D_GetTextureData2D(
 #define PS5_FNA3D_FMT_COLOR 0
 #define PS5_FNA3D_FMT_DXT5  6
 
-/* Minimum raw RGBA8 pixel count to compress: 32,768 px (128 KiB raw -> 32 KiB BC3).
- * Keeps all small pixel-art sprites (<= 128x128) 100% lossless RGBA8 while catching
- * large boss spritesheets, backgrounds, and tall animation strips (e.g. 48x2400). */
-#define PS5_BC3_MIN_PIXELS  (32768ULL)
+/* Minimum raw RGBA8 pixel count to compress: 4,096 px (64x64 = 16 KiB raw -> 4 KiB BC3).
+ * Keeps tiny inventory icons/items (< 64x64) 100% lossless RGBA8 while compressing all
+ * medium-to-giant static mod spritesheets (including non-multiple-of-4 dimensions) 4:1
+ * so 44+ modpacks + painted TilePaintSystemV2 render targets stay far below PS5's 11.7 GiB DMEM. */
+#define PS5_BC3_MIN_PIXELS  (4096ULL)
 
 /* Thread-local scope counter: > 0 only inside static art loaders (RawImg/Png/Texture2D.FromStream). */
 static _Thread_local int g_bc3_static_scope = 0;
@@ -381,22 +382,12 @@ static inline bool refine_bc1_endpoints(
     return true;
 }
 
-static void encode_bc3_block(const uint8_t *rgba_base, int stride, uint8_t *dst) {
-    uint8_t px[16][4];
+static void encode_bc3_block_pixels(const uint8_t px[16][4], uint8_t *dst) {
     int op_idx[16];
     int op_cnt = 0;
-
-    for (int py = 0; py < 4; py++) {
-        const uint8_t *row = rgba_base + (size_t)py * (size_t)stride;
-        for (int px_i = 0; px_i < 4; px_i++) {
-            int k = py * 4 + px_i;
-            px[k][0] = row[px_i * 4 + 0];
-            px[k][1] = row[px_i * 4 + 1];
-            px[k][2] = row[px_i * 4 + 2];
-            px[k][3] = row[px_i * 4 + 3];
-            if (px[k][3] > 0) {
-                op_idx[op_cnt++] = k;
-            }
+    for (int k = 0; k < 16; k++) {
+        if (px[k][3] > 0) {
+            op_idx[op_cnt++] = k;
         }
     }
 
@@ -556,6 +547,41 @@ static void encode_bc3_block(const uint8_t *rgba_base, int stride, uint8_t *dst)
     dst[15] = (uint8_t)(cbits >> 24);
 }
 
+static inline void encode_bc3_block(const uint8_t *rgba_base, int stride, uint8_t *dst) {
+    uint8_t px[16][4];
+    for (int py = 0; py < 4; py++) {
+        const uint8_t *row = rgba_base + (size_t)py * (size_t)stride;
+        for (int px_i = 0; px_i < 4; px_i++) {
+            int k = py * 4 + px_i;
+            px[k][0] = row[px_i * 4 + 0];
+            px[k][1] = row[px_i * 4 + 1];
+            px[k][2] = row[px_i * 4 + 2];
+            px[k][3] = row[px_i * 4 + 3];
+        }
+    }
+    encode_bc3_block_pixels(px, dst);
+}
+
+static void encode_bc3_block_clamped(
+    const uint8_t *src, int stride, int w, int h, int bx, int by, uint8_t *dst) {
+    uint8_t px[16][4];
+    for (int py = 0; py < 4; py++) {
+        int sy = by + py;
+        if (sy >= h) sy = h - 1;
+        const uint8_t *row = src + (size_t)sy * (size_t)stride;
+        for (int px_i = 0; px_i < 4; px_i++) {
+            int sx = bx + px_i;
+            if (sx >= w) sx = w - 1;
+            int k = py * 4 + px_i;
+            px[k][0] = row[sx * 4 + 0];
+            px[k][1] = row[sx * 4 + 1];
+            px[k][2] = row[sx * 4 + 2];
+            px[k][3] = row[sx * 4 + 3];
+        }
+    }
+    encode_bc3_block_pixels(px, dst);
+}
+
 static void decode_bc3_block(const uint8_t *src, uint8_t *rgba_base, int stride) {
     uint8_t a[8];
     a[0] = src[0];
@@ -616,6 +642,26 @@ static void decode_bc3_block(const uint8_t *src, uint8_t *rgba_base, int stride)
     }
 }
 
+static void decode_bc3_block_clamped(
+    const uint8_t *src, uint8_t *dst, int stride, int w, int h, int bx, int by) {
+    uint8_t tmp[64];
+    decode_bc3_block(src, tmp, 16);
+    for (int py = 0; py < 4; py++) {
+        int dy = by + py;
+        if (dy >= h) break;
+        uint8_t *row = dst + (size_t)dy * (size_t)stride;
+        for (int px_i = 0; px_i < 4; px_i++) {
+            int dx = bx + px_i;
+            if (dx >= w) break;
+            const uint8_t *sp = tmp + (py * 4 + px_i) * 4;
+            row[dx * 4 + 0] = sp[0];
+            row[dx * 4 + 1] = sp[1];
+            row[dx * 4 + 2] = sp[2];
+            row[dx * 4 + 3] = sp[3];
+        }
+    }
+}
+
 #ifndef PS5_BC3_UNIT_TEST
 void *__wrap_FNA3D_CreateTexture2D(
     void *device, int32_t format, int32_t width, int32_t height,
@@ -625,7 +671,6 @@ void *__wrap_FNA3D_CreateTexture2D(
         isRenderTarget == 0 &&
         levelCount == 1 &&
         width >= 16 && height >= 16 &&
-        (width & 3) == 0 && (height & 3) == 0 &&
         (uint64_t)width * (uint64_t)height >= PS5_BC3_MIN_PIXELS) {
         void *tex = __real_FNA3D_CreateTexture2D(
             device, PS5_FNA3D_FMT_DXT5, width, height, levelCount, 0);
@@ -646,11 +691,13 @@ void __wrap_FNA3D_SetTextureData2D(
     void *device, void *texture, int32_t x, int32_t y, int32_t w, int32_t h,
     int32_t level, void *data, int32_t dataLength) {
     if (data && level == 0 && w > 0 && h > 0 &&
-        (x & 3) == 0 && (y & 3) == 0 && (w & 3) == 0 && (h & 3) == 0 &&
+        (x & 3) == 0 && (y & 3) == 0 &&
         (int64_t)dataLength >= (int64_t)w * (int64_t)h * 4LL &&
         bc3_table_contains(texture)) {
-        size_t bx = (size_t)w / 4u;
-        size_t by = (size_t)h / 4u;
+        size_t bx = ((size_t)w + 3u) / 4u;
+        size_t by = ((size_t)h + 3u) / 4u;
+        size_t full_bx = (size_t)w / 4u;
+        size_t full_by = (size_t)h / 4u;
         size_t bc3_len = bx * by * 16u;
 
         if (bc3_len > tls_bc3_scratch_cap) {
@@ -662,11 +709,20 @@ void __wrap_FNA3D_SetTextureData2D(
         uint8_t *out = tls_bc3_scratch;
         const uint8_t *src = (const uint8_t *)data;
         int stride = w * 4;
-        for (size_t gy = 0; gy < by; gy++) {
+        for (size_t gy = 0; gy < full_by; gy++) {
             const uint8_t *row_ptr = src + (gy * 4u) * (size_t)stride;
             uint8_t *dst_row = out + gy * bx * 16u;
-            for (size_t gx = 0; gx < bx; gx++) {
+            for (size_t gx = 0; gx < full_bx; gx++) {
                 encode_bc3_block(row_ptr + gx * 16u, stride, dst_row + gx * 16u);
+            }
+            if (full_bx < bx) {
+                encode_bc3_block_clamped(src, stride, w, h, (int)(full_bx * 4u), (int)(gy * 4u), dst_row + full_bx * 16u);
+            }
+        }
+        if (full_by < by) {
+            uint8_t *dst_row = out + full_by * bx * 16u;
+            for (size_t gx = 0; gx < bx; gx++) {
+                encode_bc3_block_clamped(src, stride, w, h, (int)(gx * 4u), (int)(full_by * 4u), dst_row + gx * 16u);
             }
         }
         __real_FNA3D_SetTextureData2D(device, texture, x, y, w, h, 0, out, (int32_t)bc3_len);
@@ -679,22 +735,33 @@ void __wrap_FNA3D_GetTextureData2D(
     void *device, void *texture, int32_t x, int32_t y, int32_t w, int32_t h,
     int32_t level, void *data, int32_t dataLength) {
     if (data && level == 0 && w > 0 && h > 0 &&
-        (x & 3) == 0 && (y & 3) == 0 && (w & 3) == 0 && (h & 3) == 0 &&
+        (x & 3) == 0 && (y & 3) == 0 &&
         (int64_t)dataLength >= (int64_t)w * (int64_t)h * 4LL &&
         bc3_table_contains(texture)) {
-        size_t bx = (size_t)w / 4u;
-        size_t by = (size_t)h / 4u;
+        size_t bx = ((size_t)w + 3u) / 4u;
+        size_t by = ((size_t)h + 3u) / 4u;
+        size_t full_bx = (size_t)w / 4u;
+        size_t full_by = (size_t)h / 4u;
         size_t bc3_len = bx * by * 16u;
         uint8_t *tmp = (uint8_t *)malloc(bc3_len);
         if (tmp) {
             __real_FNA3D_GetTextureData2D(device, texture, x, y, w, h, 0, tmp, (int32_t)bc3_len);
             uint8_t *dst = (uint8_t *)data;
             int stride = w * 4;
-            for (size_t gy = 0; gy < by; gy++) {
+            for (size_t gy = 0; gy < full_by; gy++) {
                 uint8_t *row_ptr = dst + (gy * 4u) * (size_t)stride;
                 const uint8_t *src_row = tmp + gy * bx * 16u;
-                for (size_t gx = 0; gx < bx; gx++) {
+                for (size_t gx = 0; gx < full_bx; gx++) {
                     decode_bc3_block(src_row + gx * 16u, row_ptr + gx * 16u, stride);
+                }
+                if (full_bx < bx) {
+                    decode_bc3_block_clamped(src_row + full_bx * 16u, dst, stride, w, h, (int)(full_bx * 4u), (int)(gy * 4u));
+                }
+            }
+            if (full_by < by) {
+                const uint8_t *src_row = tmp + full_by * bx * 16u;
+                for (size_t gx = 0; gx < bx; gx++) {
+                    decode_bc3_block_clamped(src_row + gx * 16u, dst, stride, w, h, (int)(gx * 4u), (int)(full_by * 4u));
                 }
             }
             free(tmp);
