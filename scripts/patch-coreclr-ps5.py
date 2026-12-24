@@ -1360,18 +1360,23 @@ void PInvokeOverride::SetPInvokeOverride""",
         "Fast-path static P/Invoke resolution on PS5 in pinvokeoverride.cpp",
     )
 
-    # Avoid missing dl_iterate_phdr in stresslog.cpp and missing mkfifo in twowaypipe.cpp on PS5
+    # Avoid missing dl_iterate_phdr in stresslog.cpp on PS5 (mkfifo is declared in sys/stat.h and shimmed in ps5_compat_shims.c)
     replace_exact(
         root / "src/coreclr/utilcode/stresslog.cpp",
         "#else\n    dl_iterate_phdr(CopyModuleDataCallback, &param);\n#endif",
         "#elif defined(__PROSPERO__)\n    (void)param;\n#else\n    dl_iterate_phdr(CopyModuleDataCallback, &param);\n#endif",
         "Skip dl_iterate_phdr on PS5 in stresslog.cpp",
     )
+
+    # Undefine __SCE__ for gc_vxsort so Clang's immintrin.h exposes AVX-512 types/macros (CPUID-gated at runtime)
     replace_exact(
-        root / "src/coreclr/debug/debug-pal/unix/twowaypipe.cpp",
-        "#ifdef TARGET_WASI\nstatic inline int mkfifo",
-        "#if defined(TARGET_WASI) || defined(__PROSPERO__)\nstatic inline int mkfifo",
-        "Enable mkfifo stub on PS5 in twowaypipe.cpp",
+        root / "src/coreclr/gc/vxsort/CMakeLists.txt",
+        "add_library(gc_vxsort OBJECT ${VXSORT_SOURCES} ${VXSORT_TARGET_SOURCES})",
+        """add_library(gc_vxsort OBJECT ${VXSORT_SOURCES} ${VXSORT_TARGET_SOURCES})
+if(TOOLCHAIN STREQUAL "x86_64-sie-ps5")
+  target_compile_options(gc_vxsort PRIVATE -U__SCE__)
+endif()""",
+        "Undefine __SCE__ for gc_vxsort on PS5 so immintrin.h exposes AVX-512 defs",
     )
 
     # Fix upstream missing include when FEATURE_PERFTRACING=0 in proftoeeinterfaceimpl.cpp

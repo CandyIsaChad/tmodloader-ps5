@@ -30,6 +30,11 @@ EOF
 chmod +x "$ROOTFS/bin/freebsd-version"
 cp -a "$SDK/target/include/." "$ROOTFS/usr/include/"
 cp -a "$SDK/target/lib/." "$ROOTFS/usr/lib/"
+for stublib in librt.a libm.a; do
+    if [ ! -f "$ROOTFS/usr/lib/$stublib" ]; then
+        printf '!<arch>\n' > "$ROOTFS/usr/lib/$stublib"
+    fi
+done
 BUILTINS_A="$(clang --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
 cp "$BUILTINS_A" "$ROOTFS/usr/lib/libclang_rt.builtins-x86_64.a"
 
