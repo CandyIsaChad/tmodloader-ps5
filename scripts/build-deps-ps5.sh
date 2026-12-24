@@ -87,8 +87,8 @@ patch("src/joystick/SDL_joystick.c",
       "#if defined(SDL_JOYSTICK_DUMMY) || defined(SDL_JOYSTICK_DISABLED)",
       "#ifdef SDL_JOYSTICK_PS5\n    &SDL_PS5_JoystickDriver,\n#endif\n#if defined(SDL_JOYSTICK_DUMMY) || defined(SDL_JOYSTICK_DISABLED)")
 patch("CMakeLists.txt",
-      "sdl_sources(${SDL3_SOURCE_DIR}/src/video/dummy/*.c)",
-      "sdl_sources(${SDL3_SOURCE_DIR}/src/video/dummy/*.c)\nsdl_sources(${SDL3_SOURCE_DIR}/src/video/ps5/SDL_ps5video.c)\nsdl_sources(${SDL3_SOURCE_DIR}/src/audio/ps5/SDL_ps5audio.c)\nsdl_sources(${SDL3_SOURCE_DIR}/src/joystick/ps5/SDL_ps5joystick.c)")
+      '"${SDL3_SOURCE_DIR}/src/video/dummy/*.c"',
+      '"${SDL3_SOURCE_DIR}/src/video/dummy/*.c"\n      "${SDL3_SOURCE_DIR}/src/video/ps5/SDL_ps5video.c"\n      "${SDL3_SOURCE_DIR}/src/audio/ps5/SDL_ps5audio.c"\n      "${SDL3_SOURCE_DIR}/src/joystick/ps5/SDL_ps5joystick.c"')
 PYEOF
 
 cmake -S "$SRC_DIR/SDL" -B "$BUILD_DIR/SDL" -G Ninja \
