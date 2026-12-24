@@ -55,10 +55,10 @@ if [ ! -f "$ROOTFS/usr/local/lib/libssl.a" ]; then
     (
         cd "$WORK_DIR/openssl/openssl-${OPENSSL_VER}"
         CC="$PS5_CC" AR="$PS5_AR" RANLIB="$PS5_RANLIB" \
+        CFLAGS="$PS5_CFLAGS -DOPENSSL_NO_SECURE_MEMORY" \
         ./Configure BSD-x86_64 \
             no-shared no-apps no-tests no-docs no-dso no-async no-engine no-afalgeng \
-            --prefix="$ROOTFS/usr/local" --openssldir="/app0/certs" \
-            $PS5_CFLAGS -DOPENSSL_NO_SECURE_MEMORY
+            --prefix="$ROOTFS/usr/local" --openssldir="/app0/certs"
         make -j"$(nproc)" build_libs
         make install_dev
     )
