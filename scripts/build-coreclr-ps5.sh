@@ -26,6 +26,8 @@ EOF
 chmod +x "$ROOTFS/bin/freebsd-version"
 cp -a "$SDK/target/include/." "$ROOTFS/usr/include/"
 cp -a "$SDK/target/lib/." "$ROOTFS/usr/lib/"
+BUILTINS_A="$(clang --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
+cp "$BUILTINS_A" "$ROOTFS/usr/lib/libclang_rt.builtins-x86_64.a"
 
 PS5_CC="$(command -v clang)"
 PS5_CXX="$(command -v clang++)"

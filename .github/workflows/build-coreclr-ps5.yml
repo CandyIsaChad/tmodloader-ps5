@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            clang-18 lld-18 llvm-18 \
+            clang-18 lld-18 llvm-18 libclang-rt-18-dev \
             cmake ninja-build pkg-config make perl python3 curl wget unzip zstd \
             libicu-dev libkrb5-dev zlib1g-dev
           for tool in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-objcopy lld ld.lld; do
@@ -40,6 +40,12 @@ jobs:
           curl -fsSL -o .deps/native/zlib/zlib-1.3.2.tar.gz \
             https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
           bash tools/setup-native-dependencies.sh
+
+      - name: Cache PS5 static zlib + OpenSSL
+        uses: actions/cache@v4
+        with:
+          path: ~/coreclr-ps5-work/ps5-rootfs/usr/local
+          key: ps5-zlib-1.3.2-openssl-3.4.1-v1
 
       - name: Build CoreCLR + RyuJIT + BCL for x86_64-sie-ps5
         run: bash scripts/build-coreclr-ps5.sh
