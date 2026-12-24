@@ -89,8 +89,92 @@ int tml_get_available_memory_mb(void) {
     return (int)(dmem / (1024ULL * 1024ULL));
 }
 
+/* PS5 Direct-Memory VM allocator (compiled into CoreCLR minipal) */
+extern void *ps5_vmem_alloc(void *preferred_addr, size_t size, int posix_prot, uintptr_t near_anchor);
+extern void *ps5_vmem_reserve_in_range(uintptr_t range_start, uintptr_t range_end, size_t size);
+extern bool  ps5_vmem_commit(void *addr, size_t size, int posix_prot);
+extern bool  ps5_vmem_protect(void *addr, size_t size, int posix_prot);
+extern bool  ps5_vmem_release(void *addr, size_t size);
+
+void *tml_ps5_alloc_rwx(size_t size) {
+    /* Allocate near main/CoreCLR code so x86-64 rel32 jumps/calls always reach */
+    return ps5_vmem_alloc(NULL, size, 7 /* PROT_READ|PROT_WRITE|PROT_EXEC */, (uintptr_t)&tml_ps5_alloc_rwx);
+}
+
+void *tml_ps5_alloc_rwx_in_range(uintptr_t low, uintptr_t high, size_t size) {
+    void *base = ps5_vmem_reserve_in_range(low, high, size);
+    if (!base) return NULL;
+    if (!ps5_vmem_commit(base, size, 7 /* PROT_READ|PROT_WRITE|PROT_EXEC */)) {
+        ps5_vmem_release(base, size);
+        return NULL;
+    }
+    return base;
+}
+
+void tml_ps5_free_rwx(void *addr, size_t size) {
+    if (addr && size) ps5_vmem_release(addr, size);
+}
+
+uint8_t tml_ps5_patch_data(void *target, const void *data, size_t len, uint8_t is_exec, void *backup) {
+    if (!target || !data || len == 0) return 1;
+    if (backup) memcpy(backup, target, len);
+    int prot = is_exec ? 7 : 3; /* RWX or RW */
+    (void)ps5_vmem_protect(target, len, prot);
+    memcpy(target, data, len);
+    return 1;
+}
+
+size_t tml_ps5_readable_size(void *start, size_t guess) {
+    if (!start || (uintptr_t)start < 0x10000ULL || guess == 0) return 0;
+    void *qstart = NULL;
+    void *qend = NULL;
+    uint32_t qprot = 0;
+    if (sceKernelQueryMemoryProtection(start, &qstart, &qend, &qprot) == 0 && qend > start) {
+        size_t avail = (uintptr_t)qend - (uintptr_t)start;
+        return avail < guess ? avail : guess;
+    }
+    return guess;
+}
+
+extern void *pal_ps5_lookup_static_module(const char *name);
+
+void *ps5_pinvoke_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
+    (void)flags; (void)off;
+    if (fd != -1) return (void *)(intptr_t)-1;
+    uintptr_t anchor = (prot & 4 /* PROT_EXEC */) ? (uintptr_t)&ps5_pinvoke_mmap : 0;
+    void *p = ps5_vmem_alloc(addr, len, prot, anchor);
+    return p ? p : (void *)(intptr_t)-1;
+}
+
+int ps5_pinvoke_mprotect(void *addr, size_t len, int prot) {
+    return ps5_vmem_protect(addr, len, prot) ? 0 : -1;
+}
+
+int ps5_pinvoke_munmap(void *addr, size_t len) {
+    return ps5_vmem_release(addr, len) ? 0 : -1;
+}
+
+int ps5_pinvoke_getpagesize(void) {
+    return 16384;
+}
+
+long ps5_pinvoke_sysconf(int name) {
+    if (name == _SC_PAGESIZE) return 16384;
+    if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) return 16;
+    return sysconf(name);
+}
+
+void *ps5_pinvoke_dlopen(const char *path, int flags) {
+    (void)flags;
+    return pal_ps5_lookup_static_module(path);
+}
+
+int ps5_pinvoke_dlclose(void *handle) {
+    (void)handle;
+    return 0;
+}
+
 int tml_trim_native_memory(void) {
-    ps5_heap_trim();
     return tml_get_available_memory_mb();
 }
 

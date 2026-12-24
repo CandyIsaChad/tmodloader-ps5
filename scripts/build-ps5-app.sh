@@ -37,10 +37,15 @@ PINVOKE_SPECS=(
     "FNA3D:$DEPS_DIR/lib/libFNA3D.a"
     "FAudio:$DEPS_DIR/lib/libFAudio.a"
 )
-for nat in libSystem.Native.a libSystem.IO.Compression.Native.a libSystem.Security.Cryptography.Native.OpenSsl.a; do
+for nat in libSystem.Native.a libSystem.IO.Compression.Native.a libSystem.Security.Cryptography.Native.OpenSsl.a libSystem.Globalization.Native.a; do
     if [ -f "$CLR_DIR/native/$nat" ]; then
         mod="${nat%.a}"
         PINVOKE_SPECS+=("${mod}:$CLR_DIR/native/$nat")
+    fi
+done
+for brotli in "$CLR_DIR/native"/libbrotli*.a; do
+    if [ -f "$brotli" ]; then
+        PINVOKE_SPECS+=("libSystem.IO.Compression.Native:$brotli")
     fi
 done
 python3 "$ROOT/scripts/gen_pinvoke_tables.py" "$WORK/gen/ps5_pinvoke_tables.c" "${PINVOKE_SPECS[@]}"

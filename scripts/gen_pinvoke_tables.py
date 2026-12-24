@@ -48,7 +48,7 @@ def main() -> None:
     out_path = pathlib.Path(sys.argv[1])
     specs = sys.argv[2:]
 
-    modules: list[tuple[str, list[tuple[str, str]]]] = []
+    modules_map: dict[str, dict[str, str]] = {}
     all_externs: set[str] = set()
 
     for spec in specs:
@@ -57,10 +57,15 @@ def main() -> None:
         archive = pathlib.Path(parts[1])
         strip_prefix = parts[2] if len(parts) > 2 else ""
         syms = collect_symbols(archive, strip_prefix)
-        print(f"[pinvoke-gen] {mod_name}: {len(syms)} symbols from {archive.name}")
-        modules.append((mod_name, syms))
-        for _, c_sym in syms:
+        print(f"[pinvoke-gen] {mod_name}: +{len(syms)} symbols from {archive.name}")
+        bucket = modules_map.setdefault(mod_name, {})
+        for lookup_name, c_sym in syms:
+            bucket[lookup_name] = c_sym
             all_externs.add(c_sym)
+
+    modules: list[tuple[str, list[tuple[str, str]]]] = [
+        (m, sorted(d.items(), key=lambda kv: kv[0])) for m, d in modules_map.items()
+    ]
 
     lines: list[str] = [
         "/* Auto-generated static P/Invoke registry for PS5 CoreCLR (no dlopen). */",
@@ -75,6 +80,23 @@ def main() -> None:
         "extern void tml_get_native_screen_pixels(int *w, int *h, float *scale);",
         "extern int  tml_get_available_memory_mb(void);",
         "extern int  tml_trim_native_memory(void);",
+        "extern void *tml_ps5_alloc_rwx(size_t size);",
+        "extern void *tml_ps5_alloc_rwx_in_range(uintptr_t low, uintptr_t high, size_t size);",
+        "extern void tml_ps5_free_rwx(void *addr, size_t size);",
+        "extern uint8_t tml_ps5_patch_data(void *target, const void *data, size_t len, uint8_t is_exec, void *backup);",
+        "extern size_t tml_ps5_readable_size(void *start, size_t guess);",
+        "extern void *ps5_pinvoke_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off);",
+        "extern int  ps5_pinvoke_mprotect(void *addr, size_t len, int prot);",
+        "extern int  ps5_pinvoke_munmap(void *addr, size_t len);",
+        "extern int  ps5_pinvoke_getpagesize(void);",
+        "extern long ps5_pinvoke_sysconf(int name);",
+        "extern void *ps5_pinvoke_dlopen(const char *path, int flags);",
+        "extern void *pal_ps5_lookup_static_symbol(void *mod, const char *sym);",
+        "extern int  ps5_pinvoke_dlclose(void *h);",
+        "extern int  getpid(void);",
+        "extern char *getenv(const char *name);",
+        "extern int  setenv(const char *name, const char *val, int overwrite);",
+        "extern int  unsetenv(const char *name);",
         "",
     ]
 
@@ -89,8 +111,28 @@ def main() -> None:
         "static const SymEntry kHostSyms[] = {",
         '    { "tml_get_available_memory_mb", (void*)&tml_get_available_memory_mb },',
         '    { "tml_get_native_screen_pixels", (void*)&tml_get_native_screen_pixels },',
+        '    { "tml_ps5_alloc_rwx", (void*)&tml_ps5_alloc_rwx },',
+        '    { "tml_ps5_alloc_rwx_in_range", (void*)&tml_ps5_alloc_rwx_in_range },',
+        '    { "tml_ps5_free_rwx", (void*)&tml_ps5_free_rwx },',
         '    { "tml_ps5_log", (void*)&tml_ps5_log },',
+        '    { "tml_ps5_patch_data", (void*)&tml_ps5_patch_data },',
+        '    { "tml_ps5_readable_size", (void*)&tml_ps5_readable_size },',
         '    { "tml_trim_native_memory", (void*)&tml_trim_native_memory },',
+        "};",
+        "",
+        "static const SymEntry kLibcSyms[] = {",
+        '    { "dlclose", (void*)&ps5_pinvoke_dlclose },',
+        '    { "dlopen", (void*)&ps5_pinvoke_dlopen },',
+        '    { "dlsym", (void*)&pal_ps5_lookup_static_symbol },',
+        '    { "getenv", (void*)&getenv },',
+        '    { "getpagesize", (void*)&ps5_pinvoke_getpagesize },',
+        '    { "getpid", (void*)&getpid },',
+        '    { "mmap", (void*)&ps5_pinvoke_mmap },',
+        '    { "mprotect", (void*)&ps5_pinvoke_mprotect },',
+        '    { "munmap", (void*)&ps5_pinvoke_munmap },',
+        '    { "setenv", (void*)&setenv },',
+        '    { "sysconf", (void*)&ps5_pinvoke_sysconf },',
+        '    { "unsetenv", (void*)&unsetenv },',
         "};",
         "",
     ])
@@ -106,6 +148,8 @@ def main() -> None:
 
     lines.append("static const ModEntry kModules[] = {")
     lines.append('    { "__Internal", kHostSyms, sizeof(kHostSyms)/sizeof(kHostSyms[0]) },')
+    lines.append('    { "c", kLibcSyms, sizeof(kLibcSyms)/sizeof(kLibcSyms[0]) },')
+    lines.append('    { "dl", kLibcSyms, sizeof(kLibcSyms)/sizeof(kLibcSyms[0]) },')
     for idx, (mod_name, syms) in enumerate(modules):
         lines.append(f'    {{ "{mod_name}", kModSyms_{idx}, {len(syms)} }},')
     lines.append("};")

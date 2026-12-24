@@ -44,6 +44,7 @@ public static class IosPlatformCompat
             }
 
             log("[Compat] PS5 native OpenSSL + RWX Direct Memory JIT mode");
+            Ps5MonoMod.EnsureInitialized(log);
 
             InstallProcessManagerIlHooks(log);
             InstallProcessPropertyHooks(log);
